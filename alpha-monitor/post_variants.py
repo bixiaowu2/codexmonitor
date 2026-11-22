@@ -120,11 +120,11 @@ def alpha_pool(vid, picks, n_smart=None, threads=None):
     if vid == 1:      # 清单型
         head = f"我扒了全部币安Alpha代币\n只有 {n} 个同时过三道筛"
         medals = '🥇🥈🥉'
-        items = [f"{medals[i]} {s}  控盘 {c:.0f}%\n合约持仓 {o:.1f}M USDT"
+        items = [f"{medals[i] if i < len(medals) else '·'} {s}  控盘 {c:.0f}%\n合约持仓 {o:.1f}M USDT"
                  for i, (s, c, o) in enumerate(syms)]
         tail = ("三道筛: 已上合约 · 未上现货 · 大户控盘≥60%\n"
                 "现货上市前, 是资金布局的窗口\n\n"
-                "这三个你先看哪个? 👇\n#BinanceAlpha")
+                f"这 {n} 个你先看哪个? 👇\n#BinanceAlpha")
 
     elif vid == 2:    # 聚焦型
         s, c, o = syms[0]

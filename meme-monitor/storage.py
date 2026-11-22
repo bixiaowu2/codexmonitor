@@ -3,6 +3,8 @@ import contextlib,json,sqlite3,time
 from pathlib import Path
 class Store:
  def __init__(self,folder):
+ # 2026-11-21 (lead 0d33-ack): outbox 已弃用——deliver_one() 为空实现，实际推送走 meme_scan/meme_track。
+ # 表保留不删；导出/巡检勿再把 sent=0 或 pending 过期当投递故障。
   self.folder=Path(folder);self.folder.mkdir(parents=True,exist_ok=True);self.path=self.folder/'meme-radar.sqlite'
   with self.db() as d:d.executescript('''CREATE TABLE IF NOT EXISTS pairs(key TEXT PRIMARY KEY,observed REAL,payload TEXT);CREATE TABLE IF NOT EXISTS signals(key TEXT PRIMARY KEY,created REAL,payload TEXT);CREATE TABLE IF NOT EXISTS runtime(key TEXT PRIMARY KEY,value TEXT);CREATE TABLE IF NOT EXISTS outbox(key TEXT PRIMARY KEY,created REAL,payload TEXT,state TEXT DEFAULT 'pending',attempts INTEGER DEFAULT 0,next_try REAL DEFAULT 0,sent REAL,error TEXT);''')
   from forward import initialize as initialize_forward

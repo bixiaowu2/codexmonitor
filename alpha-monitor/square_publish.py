@@ -217,18 +217,24 @@ def compose_scan():
         chart = x_chart.chart_scan()
     except Exception:
         chart = None
-    picks = sa[:3]
+    # 2026-11-21：名单不截断 —— 前 3 名挂 $cashtag（广场单帖上限 3 个，超出报 220095），
+    # 其余原样符号列出。此前 sa[:3] 让第 4 名以后的候选在帖子里完全消失，
+    # 与 Telegram 每日摘要（全量候选）口径不一致。
+    picks = sa
+    _n_tag = 3
     # 变体池：按当天数据特征（个数 / 控盘度差异）选结构，避免每次千篇一律。
-    # 最多 3 个标的，每个变体渲染 ≤3 行 → cashtag 天然不超 3 个上限。
+    # n>=3 时 pick 只会给清单/对比/观察/递进/失效条件型，均能渲染全量。
     _pv = _pv_mod()
-    _p = [{'symbol': safe_cashtag(x['symbol'], x.get('address')),
+    _p = [{'symbol': (safe_cashtag(x['symbol'], x.get('address')) if i < _n_tag
+                      else str(x['symbol'])),
            'conc': x['cleaned_top10'] * 100,
-           'oi': x['oi_notional'] / 1e6} for x in picks]
+           'oi': x['oi_notional'] / 1e6} for i, x in enumerate(picks)]
     _spread = ((_p[0]['conc'] - _p[-1]['conc']) / 100) if len(_p) > 1 else 0.0
     _vid = _pv.pick('square_scan', n=len(_p), spread=_spread)
     head, items, tail = _pv.alpha_pool(_vid, _p)
     print(f"  [变体] 广场观察池 -> V{_vid} (n={len(_p)}, spread={_spread:.2f})")
-    tail += "\n\n点击币种可看实时行情与合约数据。\n数据筛选, 不构成投资建议。"
+    tail += ("\n\n带 $ 的币种可点击看实时行情与合约数据。\n"
+             "数据筛选, 不构成投资建议。")
     text = ps.compose(head, items, tail, limit=2000)
     imgs = [str(chart)] if chart and Path(chart).exists() else []
     return text, imgs
@@ -283,7 +289,7 @@ def compose_review():
         cur = []
     if cur:
         pool = ["📌 当前观察池"]
-        for m in cur[:5]:
+        for m in cur:   # 2026-11-21：不再截前 5 —— 全量列出，和 Telegram 摘要一致
             cand = safe_cashtag(m['symbol'], m.get('address'))
             if cand.startswith('$'):
                 if used >= 3:
