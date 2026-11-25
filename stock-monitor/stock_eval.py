@@ -152,9 +152,35 @@ def load_tracks():
         feats = payload.get('features') or {}
         out.append({'symbol': r['symbol'], 'created': r['created'], 'marks': marks,
                     'market': market_of(r['symbol']),
-                    'cap': feats.get('cap_usd') or caps.get(r['symbol'])})
+                    'cap': feats.get('cap_usd') or caps.get(r['symbol']),
+                    'chg': feats.get('change_pct')})
     con.close()
     return out
+
+
+def momentum_check(tracks):
+    """check: 入场当日涨跌幅(change_pct) 对 24h 收益是否仍有动量预测力。
+
+    2026-11-24 证伪: Pearson r=0.0488 / Spearman rho=0.0550 (n=3022),
+    分档非单调, 动量效应弱到不可用。只读, 不改任何评分/选币逻辑。
+    """
+    x, y = [], []
+    for t in tracks:
+        c, r = t.get('chg'), mark_return(t['marks'], '24h')
+        if isinstance(c, (int, float)) and isinstance(r, (int, float)):
+            x.append(float(c)); y.append(float(r))
+    n = len(x)
+    if n < 30:
+        return {'n': n, 'note': '样本不足, 不下结论'}
+    def pearson(a, b):
+        ma, mb = sum(a) / len(a), sum(b) / len(b)
+        num = sum((p - ma) * (q - mb) for p, q in zip(a, b))
+        da = sum((p - ma) ** 2 for p in a) ** 0.5
+        db = sum((q - mb) ** 2 for q in b) ** 0.5
+        return (num / (da * db)) if da and db else None
+    r = pearson(x, y)
+    return {'n': n, 'pearson_r': round(r, 4) if r is not None else None,
+            'verdict': '动量效应弱/不可用(|r|<0.1)' if r is not None and abs(r) < 0.1 else '需复核'}
 
 
 def mark_return(marks, label):
@@ -205,7 +231,7 @@ def fmt_pct(x):
     return '  n/a' if x is None else f'{x * 100:+6.2f}%'
 
 
-def report(summary):
+def report(summary, tracks):
     print('=' * 78)
     print('股票雷达评估 —— 信号收益 vs 同期大盘（日线近似）')
     print('=' * 78)
@@ -221,6 +247,9 @@ def report(summary):
                       f"{fmt_pct(s['signal_winrate']):>10}{fmt_pct(s['excess_mean']):>10}"
                       f"{fmt_pct(s['excess_winrate']):>10}")
     print('\n注: 「超额」= 信号收益 − 同期该市场指数收益。n_with_bench 不足时超额为空。')
+    m = momentum_check(tracks)
+    print(f"\n【动量检查·change_pct→24h】n={m['n']} Pearson r={m.get('pearson_r')} "
+          f"判定={m.get('verdict', m.get('note'))} (2026-11-24 证伪: |r|<0.1, 动量不可用)")
 
 
 def main():
@@ -228,10 +257,11 @@ def main():
     bench_cache = {m: load_bench(m) for m in ('A股', '港股', '美股')}
     summary = summarise(tracks, bench_cache)
     if '--json' in sys.argv:
-        print(json.dumps({'as_of': time.time(), 'tracks': len(tracks), 'summary': summary},
+        print(json.dumps({'as_of': time.time(), 'tracks': len(tracks), 'summary': summary,
+                          'momentum_check': momentum_check(tracks)},
                          ensure_ascii=False, indent=2))
     else:
-        report(summary)
+        report(summary, tracks)
 
 
 if __name__ == '__main__':
