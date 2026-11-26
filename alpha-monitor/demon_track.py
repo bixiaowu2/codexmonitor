@@ -98,11 +98,20 @@ def _record_track(db, sym, address, futs, price, tp1, tp2, now, api=None):
             (now, last, pk, tr, max(0.0, 1 - last / pk), int(bool(tp1)), int(bool(tp2)), row[0]))
         _forward_marks(db, row[0], row[4], e, last, now)
         _mark(db, row[0], now, last)
+        # d70c-ack fix 1: only active tracks missing a quote are backfilled;
+        # quote is current, explicitly tagged, never usable as first-touch stat.
+        if api is not None and not (row[10] or 0) and not db.execute(
+                "SELECT 1 FROM entry_quotes WHERE key=?", (row[0],)).fetchone():
+            _entry_quote(db, row[0], row[1], row[3], last, now, api,
+                         source="backfill-current")
     db.commit()
 
 
-def _entry_quote(db, key, sym, futs, last, now, api):
-    """首次入选时抓一次盘口；失败只跳过这一条, 不影响跟踪。"""
+def _entry_quote(db, key, sym, futs, last, now, api, source="bookTicker+depth5"):
+    """抓一次盘口；失败写审计, 不影响跟踪。
+
+    source 必须显式传 backfill-current 表示事后补采, 不得混入首采价可成交性统计。
+    """
     try:
         bt = api.get(FUTURES + '/fapi/v1/ticker/bookTicker', {'symbol': futs})
         dp = api.get(FUTURES + '/fapi/v1/depth', {'symbol': futs, 'limit': 5})
@@ -118,10 +127,17 @@ def _entry_quote(db, key, sym, futs, last, now, api):
             (key,symbol,futures,at,bid,ask,bid_qty,ask_qty,depth5_bid,depth5_ask,last,source)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
             (key, sym, futs, now, bid, ask, bid_qty, ask_qty,
-             depth_bid, depth_ask, last, 'bookTicker+depth5'))
+             depth_bid, depth_ask, last, source))
         db.commit()
-    except Exception:
-        pass
+    except Exception as e:
+        # d70c-ack fix 2: failure must be auditable, not silently swallowed.
+        try:
+            db.execute("CREATE TABLE IF NOT EXISTS entry_quote_failures(key TEXT, at REAL, error TEXT)")
+            db.execute("INSERT INTO entry_quote_failures(key,at,error) VALUES(?,?,?)",
+                       (key, now, type(e).__name__ + ": " + str(e)[:200]))
+            db.commit()
+        except Exception:
+            pass
 
 
 def _mark(db, key, at, last):
