@@ -34,6 +34,23 @@ TIME_EXIT_SEC = 1800
 # 配对 +10.7pp（CI +2.1~+19.2）；收益来自提前避开 10 分钟后才触发的止损/止盈。
 MARK_D = 'ab_h2_v1_time10'
 TIME_EXIT_SEC_D = 600
+# 2026-12-06 E 臂：10x-100x 非对称 Free-Roll + Moonbag（仅写独立 mark，不改 A/B/C/D 与主 paper_trade）
+# 历史 415 笔回测：BSC 均值 +22.27% (n=52, WR 36.5%)；20x 赢家 INFINITE 捕获从 +598% 升至 +930%。
+MARK_E = 'ab_h2_v1_moonbag100x'
+E_STOP_MULT = 0.75         # TP1 前紧止损 -25%
+E_COND_SEC = 900           # 满 15 分钟做条件检查
+E_COND_PEAK = 1.20         # 15m 内峰值与现价均 <1.20x 则砍死鱼；已启动则绝不提前平仓
+E_TP1 = 2.0                # 2x 卖 50% -> 100% 本金安全落袋 (Free-Roll)
+E_TREND_TRAIL_MIN_PK = 3.0 # 峰值 >=3x 后，25% 趋势仓启用 40% 宽幅追踪止盈（避免 3x->2x 洗出 20x 行情）
+E_TREND_TRAIL = 0.40
+E_TREND_FLOOR = 1.15       # 趋势仓保底 1.15x
+E_MOON_FLOOR = 1.05        # 25% Moonbag 无追踪止损，只设 1.05x 保底 + 10x/50x/100x 阶梯止盈
+# 2026-12-06 F 臂：BSC 极早期高爆发 + 10x-100x Free-Roll Moonbag（独立候选宇宙，不改 A/B/C/D/E）
+MARK_F = 'ab_h2_v1_bsc_early100x'
+F_LIQ_MIN, F_LIQ_MAX = 8000, 60000
+F_AGE_MIN, F_AGE_MAX = 2, 30
+F_MIN_VOL1H = 30000
+F_MIN_BUY_RATIO = 0.58
 AB_LIQ_MIN, AB_LIQ_MAX, AB_AGE_MIN, AB_AGE_MAX = 10000, 25000, 5, 15
 LOOKBACK_H = 24
 FIRST_SEEN_H = 30
@@ -55,6 +72,14 @@ def init(db):
         pass
     try:
         db.execute('ALTER TABLE positions ADD COLUMN pair_address TEXT')
+    except Exception:
+        pass
+    try:
+        db.execute('ALTER TABLE positions ADD COLUMN sold_frac REAL DEFAULT 0')
+    except Exception:
+        pass
+    try:
+        db.execute('ALTER TABLE positions ADD COLUMN trend_closed INT DEFAULT 0')
     except Exception:
         pass
     db.execute('CREATE INDEX IF NOT EXISTS ab_fills_by_key ON fills(key, at)')
@@ -163,6 +188,59 @@ def candidates(now):
         d['age_minutes'] = round(age_min, 1)
         # 同一标的 24h 内可能有多行（不同源/不同时刻）：只留 fetched_at 最新的一行，
         # 否则开仓会拿到最老那一行的陈价（2026-11-14 修）。
+        prev = out.get(_k)
+        if prev is None or (d.get('fetched_at') or 0) > (prev.get('fetched_at') or 0):
+            out[_k] = d
+    return list(out.values())
+
+
+def candidates_early_bsc(now):
+    """F 臂专属候选：BSC 极早期($8k-$60k 黄金池 + 池龄 2-30m + 1h量 >=$30k + 买比>=58% + 非安全阻断)。"""
+    out = {}
+    try:
+        db = sqlite3.connect(f'file:{RADAR_DB}?mode=ro', uri=True, timeout=15)
+        rows = db.execute('SELECT created, payload FROM signals WHERE created >= ?',
+                          (now - LOOKBACK_H * 3600,)).fetchall()
+        db.close()
+    except Exception as e:
+        print(f'F臂: 读 signals 失败 {e}')
+        return []
+    for _c, payload in rows:
+        try:
+            d = json.loads(payload)
+        except Exception:
+            continue
+        if str(d.get('chain') or '').lower() != 'bsc':
+            continue
+        if str(d.get('safety_status') or '').lower() == 'blocked':
+            continue
+        liq = float(d.get('liquidity_usd') or 0)
+        if not (F_LIQ_MIN <= liq <= F_LIQ_MAX):
+            continue
+        vol1h = float(d.get('volume_1h') or 0)
+        if vol1h < F_MIN_VOL1H:
+            continue
+        c = d.get('created_at')
+        if not c:
+            continue
+        try:
+            c = float(c)
+            if c > 1e14: c /= 1e6
+            elif c > 1e10: c /= 1000
+        except (TypeError, ValueError):
+            continue
+        age_min = (now - c) / 60.0
+        if not (F_AGE_MIN <= age_min <= F_AGE_MAX):
+            continue
+        buys = float(d.get('buys_1h') or 0)
+        sells = float(d.get('sells_1h') or 0)
+        if buys + sells > 0 and (buys / (buys + sells)) < F_MIN_BUY_RATIO:
+            continue
+        if not d.get('address') or not (d.get('price_usd') or 0):
+            continue
+        _k = ('bsc', str(d.get('address', '')).lower())
+        d = dict(d)
+        d['age_minutes'] = round(age_min, 1)
         prev = out.get(_k)
         if prev is None or (d.get('fetched_at') or 0) > (prev.get('fetched_at') or 0):
             out[_k] = d
@@ -307,9 +385,9 @@ def run(matches, now=None, verbose=True):
             _jup = jupiter_prices(_sol)
     except Exception:
         _jup = {}
-    def open_positions(mark):
+    def open_positions(mark, cand_list=None):
         opened_n = 0
-        for d in _cands:
+        for d in (cand_list if cand_list is not None else _cands):
             key = f"H2|{mark}|{d.get('chain')}:{str(d.get('address', '')).lower()}"
             prev = db.execute('SELECT closed, closed_at FROM positions WHERE key=?', (key,)).fetchone()
             if prev is not None:
@@ -329,7 +407,7 @@ def run(matches, now=None, verbose=True):
                        'last_price,last_at,liquidity_usd,market_cap,score,onchain_liq,pair_address)'
                        ' VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                        (key, ARM, mark, d.get('symbol'), d.get('chain'), d.get('address'),
-                        entry, now, entry, entry * (1 - STOP_PCT), entry, now,
+                        entry, now, entry, entry * (E_STOP_MULT if mark in (MARK_E, MARK_F) else (1 - STOP_PCT)), entry, now,
                         d.get('liquidity_usd'), d.get('market_cap'),
                         (d.get('score_meta') or {}).get('score'), _ocl, _pair))
             opened_n += 1
@@ -339,10 +417,14 @@ def run(matches, now=None, verbose=True):
     opened_b = open_positions(MARK_B)
     opened_c = open_positions(MARK_C)
     opened_d = open_positions(MARK_D)
+    opened_e = open_positions(MARK_E)
+    _cands_f = candidates_early_bsc(now)
+    opened_f = open_positions(MARK_F, _cands_f)
     for p in db.execute('SELECT * FROM positions WHERE closed=0').fetchall():
         is_b = (p['mark'] == MARK_B)
         is_c = (p['mark'] == MARK_C)
         is_d = (p['mark'] == MARK_D)
+        is_e = (p['mark'] in (MARK_E, MARK_F))
         entry = p['entry'] or 0
         # 2026-11-11：Jupiter 认识这个币但没有 usdPrice = 流动性≈0，已死透。
         # 原来会一直挂到 7 天超时才平，且用死前的 last_price 结算 —— 低估亏损。
@@ -351,7 +433,7 @@ def run(matches, now=None, verbose=True):
         if (str(p['chain']) == 'solana' and p['address'] in _jup
                 and _jup[p['address']] is None
                 and now - (p['opened'] or now) >= 1800):
-            left = 1.0 - (int(p['tp1_done']) + int(p['tp2_done'])) / 3.0
+            left = max(0.0, 1.0 - float(p['sold_frac'] or 0.0)) if is_e else (1.0 - (int(p['tp1_done']) + int(p['tp2_done'])) / 3.0)
             if left > 0:
                 db.execute('INSERT INTO fills VALUES(?,?,?,?,?,?,?)',
                            (p['key'], ARM, now, 'dead', 0.0, 0.0, -left))
@@ -365,7 +447,7 @@ def run(matches, now=None, verbose=True):
         if not price:
             if entry > 0 and now - p['opened'] >= MAX_HOLD_DAYS * 86400:
                 last = p['last_price'] or entry
-                left = 1.0 - (int(p['tp1_done']) + int(p['tp2_done'])) / 3.0
+                left = max(0.0, 1.0 - float(p['sold_frac'] or 0.0)) if is_e else (1.0 - (int(p['tp1_done']) + int(p['tp2_done'])) / 3.0)
                 if left > 0 and last:
                     m = last / entry
                     db.execute('INSERT INTO fills VALUES(?,?,?,?,?,?,?)',
@@ -391,7 +473,80 @@ def run(matches, now=None, verbose=True):
         # 2026-11-14 修 bug：close_part 原来定义在 B 臂规则**之后**，
         # B 臂第一次触发就会 UnboundLocalError（run() 整体抛错、整轮不处理）。
         # 定义已提到所有调用之前。
-        # 2026-11-13 B 臂专属：首次跌破 -30% 即全部出掉（用户批准的 A/B 对比）
+        if is_e:
+            sf = float(p['sold_frac'] or 0.0)
+            tc = int(p['trend_closed'] or 0)
+            tp1_d = int(p['tp1_done'] or 0)
+            tp2_d = int(p['tp2_done'] or 0)
+            if not tp1_d:
+                if mult <= E_STOP_MULT:
+                    rem = max(0.0, 1.0 - sf)
+                    if rem > 0:
+                        close_part('e_stop25', rem, price)
+                    db.execute("UPDATE positions SET sold_frac=1.0, closed=1, closed_at=?, note=? WHERE key=?",
+                               (now, 'E臂止损-25%', p['key']))
+                    closed += 1; continue
+                if now - (p['opened'] or now) >= E_COND_SEC and (peak / entry) < E_COND_PEAK and mult < E_COND_PEAK:
+                    rem = max(0.0, 1.0 - sf)
+                    if rem > 0:
+                        close_part('e_cond15m', rem, price)
+                    db.execute("UPDATE positions SET sold_frac=1.0, closed=1, closed_at=?, note=? WHERE key=?",
+                               (now, 'E臂15分未启动出局', p['key']))
+                    closed += 1; continue
+                if mult >= E_TP1:
+                    sell = min(0.50, max(0.0, 1.0 - sf))
+                    if sell > 0:
+                        close_part('e_tp1_freeroll', sell, price)
+                        sf += sell
+                    tp1_d = 1
+                    db.execute('UPDATE positions SET tp1_done=1, sold_frac=? WHERE key=?', (sf, p['key']))
+            if tp1_d:
+                if tc == 0 and ((peak / entry >= E_TREND_TRAIL_MIN_PK and price <= peak * (1.0 - E_TREND_TRAIL)) or mult <= E_TREND_FLOOR):
+                    sell = min(0.25, max(0.0, 1.0 - sf))
+                    if sell > 0:
+                        close_part('e_trend', sell, price)
+                        sf += sell
+                    tc = 1
+                rem = max(0.0, 1.0 - sf)
+                if rem > 0:
+                    if mult <= E_MOON_FLOOR:
+                        close_part('e_moon_floor', rem, price)
+                        sf = 1.0
+                    else:
+                        if tp2_d < 1 and mult >= 10.0:
+                            sell = min(0.10, max(0.0, 1.0 - sf))
+                            if sell > 0:
+                                close_part('e_moon10x', sell, price)
+                                sf += sell
+                            tp2_d = 1
+                        if tp2_d < 2 and mult >= 50.0:
+                            sell = min(0.10, max(0.0, 1.0 - sf))
+                            if sell > 0:
+                                close_part('e_moon50x', sell, price)
+                                sf += sell
+                            tp2_d = 2
+                        if tp2_d < 3 and mult >= 100.0:
+                            sell = max(0.0, 1.0 - sf)
+                            if sell > 0:
+                                close_part('e_moon100x', sell, price)
+                                sf = 1.0
+                            tp2_d = 3
+                db.execute('UPDATE positions SET sold_frac=?, trend_closed=?, tp2_done=? WHERE key=?',
+                           (sf, tc, tp2_d, p['key']))
+                if sf >= 0.999:
+                    db.execute("UPDATE positions SET closed=1, closed_at=?, note=? WHERE key=?",
+                               (now, 'E臂阶梯/止盈完成', p['key']))
+                    closed += 1; continue
+            if now - (p['opened'] or now) >= MAX_HOLD_DAYS * 86400:
+                rem = max(0.0, 1.0 - sf)
+                if rem > 0:
+                    close_part('e_timeout', rem, price)
+                db.execute("UPDATE positions SET sold_frac=1.0, closed=1, closed_at=?, note=? WHERE key=?",
+                           (now, 'E臂持有到期', p['key']))
+                closed += 1
+            continue
+
+                # 2026-11-13 B 臂专属：首次跌破 -30% 即全部出掉（用户批准的 A/B 对比）
         if is_b and price <= entry * EARLY_STOP:
             left = 1.0 - (int(p['tp1_done']) + int(p['tp2_done'])) / 3.0
             if left > 0:
@@ -448,7 +603,7 @@ def run(matches, now=None, verbose=True):
     if verbose:
         tot = db.execute('SELECT COUNT(*) FROM positions').fetchone()[0]
         print(f'实验臂 H2({MARK}): 新开仓 {opened} | 平仓 {closed} | 台账共 {tot} 笔')
-        print(f'  B 臂新开仓 {opened_b} | C 臂新开仓 {opened_c} | D 臂新开仓 {opened_d}')
+        print(f'  B 臂新开仓 {opened_b} | C 臂新开仓 {opened_c} | D 臂新开仓 {opened_d} | E 臂新开仓 {opened_e} | F 臂(BSC早期) {opened_f}')
     db.close()
     return opened, closed
 
@@ -483,11 +638,31 @@ def report():
     rows_d = db.execute('SELECT * FROM positions WHERE mark=?', (MARK_D,)).fetchall()
     cl_d = [r['realized'] for r in rows_d if r['closed'] and r['realized'] is not None]
     print(f'  D 臂({MARK_D}): 共 {len(rows_d)} 笔 | 已平 {len(cl_d)}')
-    for _lbl, _cl in (('B', cl_b), ('C', cl_c), ('D', cl_d)):
+    rows_e = db.execute('SELECT * FROM positions WHERE mark=?', (MARK_E,)).fetchall()
+    cl_e = [r['realized'] for r in rows_e if r['closed'] and r['realized'] is not None]
+    print(f'  E 臂({MARK_E}): 共 {len(rows_e)} 笔 | 已平 {len(cl_e)}')
+    rows_f = db.execute('SELECT * FROM positions WHERE mark=?', (MARK_F,)).fetchall()
+    cl_f = [r['realized'] for r in rows_f if r['closed'] and r['realized'] is not None]
+    print(f'  F 臂({MARK_F}): 共 {len(rows_f)} 笔 | 已平 {len(cl_f)}')
+    for _lbl, _cl in (('B', cl_b), ('C', cl_c), ('D', cl_d), ('E', cl_e), ('F', cl_f)):
         if _cl:
             vv = sorted(_cl)
             print(f'    {_lbl} 均值 {sum(_cl)/len(_cl)*100:+.1f}% | 中位 {vv[len(_cl)//2]*100:+.1f}%'
                   f' | 归零 {sum(1 for x in _cl if x<=-0.99)} 笔')
+    if cl_e:
+        for _ch in ('bsc', 'solana'):
+            _ce = [r for r in rows_e if r['closed'] and r['realized'] is not None and r['chain'] == _ch]
+            if _ce:
+                _vv = sorted(r['realized'] for r in _ce)
+                _wr = sum(1 for x in _vv if x > 0) / len(_vv) * 100
+                _g10 = sum(1 for r in _ce if r['entry'] and (r['peak'] / r['entry']) >= 10)
+                print(f'      E-{_ch}: n={len(_ce)} 均值 {sum(_vv)/len(_vv)*100:+.1f}% 中位 {_vv[len(_vv)//2]*100:+.1f}% 胜率 {_wr:.1f}% >=10x {_g10}笔')
+    if cl_f:
+        _vf = sorted(cl_f)
+        _wrf = sum(1 for x in _vf if x > 0) / len(_vf) * 100
+        _g2f = sum(1 for r in rows_f if r['closed'] and r['entry'] and (r['peak'] / r['entry']) >= 2)
+        _g10f = sum(1 for r in rows_f if r['closed'] and r['entry'] and (r['peak'] / r['entry']) >= 10)
+        print(f'      F-bsc: n={len(_vf)} 均值 {sum(_vf)/len(_vf)*100:+.1f}% 中位 {_vf[len(_vf)//2]*100:+.1f}% 胜率 {_wrf:.1f}% >=2x {_g2f}笔 >=10x {_g10f}笔')
     db.close()
 
 

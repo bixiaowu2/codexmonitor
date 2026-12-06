@@ -99,6 +99,25 @@ def features_of(row):
     soc = row.get('socials') or {}
     if isinstance(soc, dict):
         f['socials'] = ','.join(sorted(k for k, v in soc.items() if v))[:120]
+    # 2026-12-06: 补齐标准别名键（保留全部原始键），打通早期扫描器与后续选币特征读取
+    aliases = (
+        ('liquidity', 'liquidity_usd'),
+        ('volume', 'volume_1h'),
+        ('marketCap', 'fdv'),
+        ('marketCap', 'market_cap'),
+        ('countBuy', 'buys_1h'),
+        ('countSell', 'sells_1h'),
+        ('smartMoneyHolders', 'smart_wallet_hits'),
+    )
+    for src_k, dst_k in aliases:
+        if f.get(src_k) is not None and f.get(dst_k) is None:
+            f[dst_k] = f[src_k]
+    if f.get('createTime') is not None and f.get('pool_created_at') is None:
+        try:
+            ct = float(f['createTime'])
+            f['pool_created_at'] = ct / 1000.0 if ct > 1e12 else ct
+        except (TypeError, ValueError):
+            pass
     return f
 
 

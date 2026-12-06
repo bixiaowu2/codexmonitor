@@ -20,6 +20,7 @@ import yfinance as yf
 DATA = Path('/var/lib/stock-radar')
 MATCHES = DATA / 'stock_matches.json'
 STATE = DATA / 'scan_state.json'
+SCAN_V2 = os.environ.get('STOCK_SCAN_V2', '1') != '0'
 
 
 # ---------- 钉钉降频 ----------
@@ -199,15 +200,6 @@ def main():
     # 注意: 这里的"集中度高 = 利好"只适用于**上市公司股权**(大股东控盘=筹码锁定)。
     # meme 那边(safety.py)把高集中度判为**风险** —— 因为 DEX 代币的高控盘 = 随时砸盘。
     # 两者不矛盾, 是标的性质不同; 不要为了"统一"而改掉任一侧。
-    for c in cands:
-        s = c['_score']
-        conc = c['_conc']
-        if conc is not None and conc >= 30 and s >= 50:
-            c['_tier'] = 'S'
-        elif (conc is not None and conc >= 20) or s >= 45:
-            c['_tier'] = 'A'
-        else:
-            c['_tier'] = 'B'
     def mkt_of(c):
         sym = c.get('symbol', '')
         if sym.endswith('.SS') or sym.endswith('.SZ'):
@@ -219,9 +211,42 @@ def main():
         return '美股'
     for c in cands:
         c['_mkt'] = mkt_of(c)
+    for c in cands:
+        s = c['_score']
+        conc = c['_conc']
+        cap = c.get('cap_usd') or 0
+        ai_hits = c.get('ai_board_hits') or 0
+        if SCAN_V2:
+            if c['_mkt'] == 'A股' and 5e8 <= cap <= 5e9 and (s >= 45 or (s >= 38 and ai_hits >= 2)):
+                c['_tier'] = 'S'
+            elif (conc is not None and conc >= 20) or s >= 45:
+                c['_tier'] = 'A'
+            else:
+                c['_tier'] = 'B'
+        else:
+            if conc is not None and conc >= 30 and s >= 50:
+                c['_tier'] = 'S'
+            elif (conc is not None and conc >= 20) or s >= 45:
+                c['_tier'] = 'A'
+            else:
+                c['_tier'] = 'B'
     sa = [c for c in cands if c['_tier'] in ('S', 'A')]
     sa.sort(key=lambda c: (-(c['_conc'] if c['_conc'] is not None else -1), -(c['_score'] or 0)))
     s_tier = [{'symbol': c.get('symbol'), 'name': c.get('name'), 'conc': c['_conc'], 'tier': 'S'} for c in sa if c['_tier'] == 'S']
+    prev = {}
+    pf = MATCHES.with_suffix('.prev.json')
+    if pf.exists():
+        try:
+            prev = {x['symbol']: x for x in json.loads(pf.read_text())}
+        except Exception:
+            pass
+    if SCAN_V2:
+        a_cands = [c for c in cands if c['_mkt'] == 'A股']
+        a_all_stale = bool(a_cands) and all(not c.get('fresh', False) for c in a_cands)
+        if a_all_stale and not any(str(x.get('symbol', '')).endswith(('.SS', '.SZ')) for x in s_tier):
+            for sym, item in prev.items():
+                if str(sym).endswith(('.SS', '.SZ')):
+                    s_tier.append(item)
     MATCHES.write_text(json.dumps(s_tier, ensure_ascii=False, indent=2))
     # 2026-10-25 补度量: 每天归档一份 S 级名单。stock_matches.json 每天被覆盖、只留一份 .prev.json,
     # 于是「S 级是否比非 S 级好」只能用**今天的名单**去回溯评估 → 前视污染。
@@ -235,20 +260,15 @@ def main():
         pass
 
     ts = time.strftime('%m-%d %H:%M UTC', time.gmtime())
-    prev = {}
-    pf = MATCHES.with_suffix('.prev.json')
-    if pf.exists():
-        try:
-            prev = {x['symbol']: x for x in json.loads(pf.read_text())}
-        except Exception:
-            pass
     cur = {x['symbol']: x for x in s_tier}
     new = [s for s in cur if s not in prev]
     gone = [s for s in prev if s not in cur]
     pf.write_text(json.dumps(s_tier, ensure_ascii=False))
 
     header = f'📈 股票 S级候选 @ {ts}'
-    cond = ("条件: 真实大股东控盘≥30% 且 score≥50 (A级: 控盘≥20% 或 score≥45); "
+    cond = ("条件(v2): A股5-50亿美元中盘正Alpha主线(score≥45 或 score≥38且AI≥2板块, 休市保留上日A股); 港/美股仅作A/B观察池"
+            if SCAN_V2 else
+            "条件: 真实大股东控盘≥30% 且 score≥50 (A级: 控盘≥20% 或 score≥45); "
             "A股=akshare十大流通股东(剔除HKSCC/基金/资管/保险); 美股/港股=yfinance内部人持股; "
             "S级触发启动/回撤/止盈/技术面")
     body_lines = [header, cond, '']

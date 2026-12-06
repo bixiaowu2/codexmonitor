@@ -26,6 +26,12 @@ FR_NEG = -0.001
 OI_SURGE = 1.30
 TP1 = 3.0   # 第一档止盈倍数
 TP2 = 10.0  # 第二档止盈倍数
+CONVEX_ALERTS = os.environ.get('DEMON_CONVEX_ALERTS', '1') != '0'
+BE_TRIGGER = 1.25     # 较入选价峰值 >=1.25x 激活保本线
+BE_STOP = 1.02        # 激活后跌回 <=1.02x 推保本止损预警
+ENTRY_TP1 = 1.60      # 较入选价 1.6x 建议先出 35% 锁利
+ENTRY_TP2 = 4.00      # 4.0x 再出 35%
+ENTRY_TP3 = 10.00     # 10.0x 出 15%，留 15% Moonbag 博 50x-100x
 PRICE_CACHE = DATA / 'price_cache.json'
 
 # ---------------------------------------------------------------- 结果表
@@ -59,9 +65,54 @@ def _init_tracks():
     db.execute('''CREATE TABLE IF NOT EXISTS track_marks(
         key TEXT NOT NULL, at REAL NOT NULL, last REAL,
         PRIMARY KEY(key, at))''')
+    db.execute('''CREATE TABLE IF NOT EXISTS alpha_tracks_a(
+        key TEXT PRIMARY KEY,
+        symbol TEXT, address TEXT, futures TEXT,
+        first_seen REAL, last_seen REAL,
+        entry REAL, last REAL, peak REAL, trough REAL,
+        updates INTEGER DEFAULT 0)''')
     db.execute('DELETE FROM track_marks WHERE at < ?', (time.time() - 90 * 86400,))
     db.commit()
     return db
+
+
+def _record_track_a(db, sym, address, futs, last, now):
+    if not last or last <= 0:
+        return
+    row = db.execute('SELECT key, entry, peak, trough, last_seen FROM alpha_tracks_a WHERE symbol=? ORDER BY first_seen DESC LIMIT 1',
+                     (sym,)).fetchone()
+    if row is None or (now - (row[4] or 0)) > RESET_AFTER:
+        key = f'{sym}:A:{time.strftime("%Y%m%d", time.gmtime(now))}'
+        db.execute('''INSERT OR REPLACE INTO alpha_tracks_a
+            (key,symbol,address,futures,first_seen,last_seen,entry,last,peak,trough,updates)
+            VALUES(?,?,?,?,?,?,?,?,?,?,1)''',
+            (key, sym, address, futs, now, now, last, last, last, last))
+    else:
+        e = row[1] or last
+        pk = max(row[2] or e, last)
+        tr = min(row[3] or e, last)
+        db.execute('''UPDATE alpha_tracks_a
+            SET last_seen=?, last=?, peak=?, trough=?, updates=updates+1
+            WHERE key=?''', (now, last, pk, tr, row[0]))
+
+
+def fetch_depth5_ask(api, futs, tdb=None, sym=None):
+    try:
+        dp = api.get(FUTURES + '/fapi/v1/depth', {'symbol': futs, 'limit': 5})
+        asks = (dp or {}).get('asks') or []
+        d5 = sum(num(px) * num(q) for px, q in asks[:5] if num(px) and num(q))
+        if d5 > 0:
+            return d5
+    except Exception:
+        pass
+    if tdb is not None and sym:
+        try:
+            r = tdb.execute('SELECT depth5_ask FROM entry_quotes WHERE symbol=? ORDER BY at DESC LIMIT 1', (sym,)).fetchone()
+            if r and r[0]:
+                return float(r[0])
+        except Exception:
+            pass
+    return None
 
 
 def _record_track(db, sym, address, futs, price, tp1, tp2, now, api=None):
@@ -302,6 +353,9 @@ def main():
     fr_alerted = set(state.get('fr_alerted', []))
     oi_snap = state.get('oi_snap', {})
     tp_hit = set(state.get('tp_hit', []))
+    be_armed = set(state.get('be_armed', []))
+    be_fired = set(state.get('be_fired', []))
+    entry_tp_hit = set(state.get('entry_tp_hit', []))
 
     api = PublicAPI('/var/lib/demon-radar/track-cache', ttl=300)
     alerts = []
@@ -350,6 +404,35 @@ def main():
                               api=api)
             except Exception:
                 pass   # 记录失败不能影响跟踪与告警
+        if CONVEX_ALERTS and tdb is not None and price:
+            try:
+                _tr = tdb.execute('SELECT entry, peak FROM alpha_tracks WHERE symbol=? AND closed=0 ORDER BY first_seen DESC LIMIT 1', (sym,)).fetchone()
+                if _tr and _tr[0] and _tr[0] > 0:
+                    _e, _pk = float(_tr[0]), float(_tr[1] or _tr[0])
+                    _cur_m = last / _e
+                    _pk_m = max(_pk, last) / _e
+                    if _pk_m >= BE_TRIGGER:
+                        be_armed.add(sym)
+                    _d5_cache = None
+                    def _d5_line():
+                        nonlocal _d5_cache
+                        if _d5_cache is None:
+                            _d5_cache = fetch_depth5_ask(api, futs, tdb, sym)
+                        return f"\n5档卖盘深度≈${_d5_cache:.0f}（建议单笔不超过此额防滑点）" if _d5_cache else ""
+                    if sym in be_armed and _cur_m <= BE_STOP and sym not in be_fired:
+                        alerts.append(f"🛡️ 保本止损预警 · {sym}\n入选价 {_e:.6g}，峰值 {_pk:.6g} ({_pk_m:.2f}x) 已回落至 {_cur_m:.2f}x ({last:.6g})。{_d5_line()}")
+                        be_fired.add(sym)
+                    if _cur_m >= ENTRY_TP3 and sym + ':etp3' not in entry_tp_hit:
+                        alerts.append(f"🚀 10x Moonbag 止盈 · {sym}\n较入选价 {_e:.6g} 已达 {_cur_m:.2f}x ({last:.6g})，建议出 15%，留 15% Moonbag 博 50x-100x。{_d5_line()}")
+                        entry_tp_hit.add(sym + ':etp3')
+                    elif _cur_m >= ENTRY_TP2 and sym + ':etp2' not in entry_tp_hit:
+                        alerts.append(f"💰 入选4x分批止盈 · {sym}\n较入选价 {_e:.6g} 已达 {_cur_m:.2f}x ({last:.6g})，建议再出 35%，留 30% Moonbag。{_d5_line()}")
+                        entry_tp_hit.add(sym + ':etp2')
+                    elif _cur_m >= ENTRY_TP1 and sym + ':etp1' not in entry_tp_hit:
+                        alerts.append(f"💰 入选1.6x锁利 · {sym}\n较入选价 {_e:.6g} 已达 {_cur_m:.2f}x ({last:.6g})，建议先出 35% 并将止损上移至保本 1.02x。{_d5_line()}")
+                        entry_tp_hit.add(sym + ':etp1')
+            except Exception:
+                pass
         frs = fetch_funding(api, futs)
         if frs:
             cur = frs[-1]
@@ -369,9 +452,22 @@ def main():
 
     # oi_snap 只保留本轮的 S 档 —— 否则掉档币的值永久残留，
     # 等它回到 S 档时会被当成「前期」比，误报「持仓异动」。
+    a_tier = [m for m in matches if m.get('tier') == 'A']
+    if tdb is not None and a_tier:
+        for am in a_tier:
+            try:
+                _ap = fetch_price(api, am.get('futures', am['symbol'] + 'USDT'))
+                if _ap and _ap.get('last'):
+                    _record_track_a(tdb, am['symbol'], am.get('address'), am.get('futures', am['symbol'] + 'USDT'), _ap['last'], time.time())
+            except Exception:
+                pass
+        try:
+            tdb.commit()
+        except Exception:
+            pass
     _alive = {m['symbol'] for m in s_tier}
     oi_snap = {k: v for k, v in oi_snap.items() if k in _alive}
-    state.update({'drawn_symbols': list(drawn), 'drawn_dd': drawn_dd, 'drawn_ts': drawn_ts, 'fr_alerted': list(fr_alerted), 'oi_snap': oi_snap, 'tp_hit': list(tp_hit), 'last_run': time.time()})
+    state.update({'drawn_symbols': list(drawn), 'drawn_dd': drawn_dd, 'drawn_ts': drawn_ts, 'fr_alerted': list(fr_alerted), 'oi_snap': oi_snap, 'tp_hit': list(tp_hit), 'be_armed': list(be_armed), 'be_fired': list(be_fired), 'entry_tp_hit': list(entry_tp_hit), 'last_run': time.time()})
     STATE.write_text(json.dumps(state, ensure_ascii=False))
     if tdb is not None:
         try:

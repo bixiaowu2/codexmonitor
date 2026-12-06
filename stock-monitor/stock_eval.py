@@ -190,6 +190,72 @@ def mark_return(marks, label):
     return m.get('return')
 
 
+def clean_tracks(tracks, max_abs_ret=1.0):
+    """按 (symbol, UTC日) 去重保留首条，并剔除 |return| > max_abs_ret 的极端离群 mark。"""
+    seen = set()
+    cleaned = []
+    dedup_dropped = 0
+    outlier_dropped = 0
+    for t in sorted(tracks, key=lambda x: x.get('created') or 0):
+        day = time.strftime('%Y-%m-%d', time.gmtime(t.get('created') or 0))
+        k = (t['symbol'], day)
+        if k in seen:
+            dedup_dropped += 1
+            continue
+        seen.add(k)
+        new_marks = {}
+        for lbl, m in (t.get('marks') or {}).items():
+            if isinstance(m, dict) and not m.get('missing') and isinstance(m.get('return'), (int, float)):
+                if abs(float(m['return'])) > max_abs_ret:
+                    outlier_dropped += 1
+                    continue
+            new_marks[lbl] = m
+        nt = dict(t)
+        nt['marks'] = new_marks
+        cleaned.append(nt)
+    return cleaned, {'raw': len(tracks), 'cleaned': len(cleaned),
+                     'dedup_dropped': dedup_dropped, 'outlier_marks_dropped': outlier_dropped}
+
+
+def summarise_stier(cleaned_tracks, bench_cache, hist_path='/var/lib/stock-radar/stock_matches_history.jsonl'):
+    """用历史 S 级快照做无前视偏差的前瞻对比（只看 created 前 36h 内最近一份名单）。"""
+    hp = Path(hist_path)
+    if not hp.exists():
+        return {}
+    snaps = []
+    for line in hp.read_text(encoding='utf-8').splitlines():
+        if not line.strip():
+            continue
+        try:
+            d = json.loads(line)
+            snaps.append((float(d['at']), set(d.get('symbols') or [])))
+        except Exception:
+            continue
+    snaps.sort(key=lambda x: x[0])
+    if not snaps:
+        return {}
+    groups = {'S级': [], '非S级': []}
+    for t in cleaned_tracks:
+        ca = float(t.get('created') or 0)
+        best = None
+        for at, syms in snaps:
+            if at <= ca and (ca - at) <= 36 * 3600:
+                best = syms
+            elif at > ca:
+                break
+        if best is None:
+            continue
+        groups['S级' if t['symbol'] in best else '非S级'].append(t)
+    res = {}
+    for gname, rows in groups.items():
+        if not rows:
+            continue
+        sub = summarise(rows, bench_cache)['全部']['全部']
+        if sub:
+            res[gname] = sub
+    return res
+
+
 def summarise(tracks, bench_cache):
     """返回 {维度: {分档: {horizon: {...}}}}"""
     def agg(rows):
@@ -231,21 +297,32 @@ def fmt_pct(x):
     return '  n/a' if x is None else f'{x * 100:+6.2f}%'
 
 
-def report(summary, tracks):
+def _print_groups(title, groups):
+    print(f'\n{title}')
+    print(f"  {'分档':<14}{'窗口':<6}{'n':>5}{'信号均值':>10}{'信号胜率':>10}{'超额均值':>10}{'超额胜率':>10}")
+    for gname, hs in groups.items():
+        for label, _ in HORIZONS:
+            s = hs.get(label)
+            if not s:
+                continue
+            print(f"  {gname:<14}{label:<6}{s['n']:>5}{fmt_pct(s['signal_mean']):>10}"
+                  f"{fmt_pct(s['signal_winrate']):>10}{fmt_pct(s['excess_mean']):>10}"
+                  f"{fmt_pct(s['excess_winrate']):>10}")
+
+
+def report(summary, tracks, clean_summary=None, clean_stats=None, stier_summary=None):
     print('=' * 78)
     print('股票雷达评估 —— 信号收益 vs 同期大盘（日线近似）')
     print('=' * 78)
     for dim, groups in summary.items():
-        print(f'\n【{dim}】')
-        print(f"  {'分档':<14}{'窗口':<6}{'n':>5}{'信号均值':>10}{'信号胜率':>10}{'超额均值':>10}{'超额胜率':>10}")
-        for gname, hs in groups.items():
-            for label, _ in HORIZONS:
-                s = hs.get(label)
-                if not s:
-                    continue
-                print(f"  {gname:<14}{label:<6}{s['n']:>5}{fmt_pct(s['signal_mean']):>10}"
-                      f"{fmt_pct(s['signal_winrate']):>10}{fmt_pct(s['excess_mean']):>10}"
-                      f"{fmt_pct(s['excess_winrate']):>10}")
+        _print_groups(f'【{dim}】', groups)
+    if clean_summary and clean_stats:
+        print('\n' + '-' * 78)
+        print(f"【清洁口径（日去重 -{clean_stats['dedup_dropped']} 笔 + 剔 |ret|>100% -{clean_stats['outlier_marks_dropped']} 笔）】")
+        for dim, groups in clean_summary.items():
+            _print_groups(f'【清洁·{dim}】', groups)
+    if stier_summary:
+        _print_groups('【S 级历史名单前瞻对比（清洁口径·无前视偏差）】', stier_summary)
     print('\n注: 「超额」= 信号收益 − 同期该市场指数收益。n_with_bench 不足时超额为空。')
     m = momentum_check(tracks)
     print(f"\n【动量检查·change_pct→24h】n={m['n']} Pearson r={m.get('pearson_r')} "
@@ -256,12 +333,17 @@ def main():
     tracks = load_tracks()
     bench_cache = {m: load_bench(m) for m in ('A股', '港股', '美股')}
     summary = summarise(tracks, bench_cache)
+    cleaned, clean_stats = clean_tracks(tracks)
+    clean_summary = summarise(cleaned, bench_cache)
+    stier_summary = summarise_stier(cleaned, bench_cache)
     if '--json' in sys.argv:
         print(json.dumps({'as_of': time.time(), 'tracks': len(tracks), 'summary': summary,
+                          'clean_stats': clean_stats, 'clean_summary': clean_summary,
+                          'stier_summary': stier_summary,
                           'momentum_check': momentum_check(tracks)},
                          ensure_ascii=False, indent=2))
     else:
-        report(summary, tracks)
+        report(summary, tracks, clean_summary, clean_stats, stier_summary)
 
 
 if __name__ == '__main__':

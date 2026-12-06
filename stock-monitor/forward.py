@@ -1,6 +1,7 @@
 """Forward measurements with explicit endpoint gaps, not future-price backfills."""
 from __future__ import annotations
-import json, math, time
+import json, math, os, time
+DEDUP_SECONDS = int(os.environ.get('STOCK_FORWARD_DEDUP_SEC', '86400'))
 
 HORIZONS=((3600,'1h'),(21600,'6h'),(86400,'24h'),(604800,'7d'))
 GRACE_SECONDS=1800
@@ -54,6 +55,11 @@ def register(db,key,instrument_key,symbol,market,entry,payload,now=None):
     now=time.time() if now is None else now
     if not valid_number(entry) or not valid_number(now):return False
     initialize(db)
+    if DEDUP_SECONDS > 0:
+        dup = db.execute('SELECT 1 FROM forward_tracks WHERE instrument_key=? AND created >= ? LIMIT 1',
+                         (instrument_key, now - DEDUP_SECONDS)).fetchone()
+        if dup is not None:
+            return False
     saved=dict(payload,ledger_version=LEDGER_VERSION)
     db.execute('''INSERT OR IGNORE INTO forward_tracks
       (key,instrument_key,symbol,market,created,entry,last,peak,trough,checked,marks,payload,status,max_drawdown)
