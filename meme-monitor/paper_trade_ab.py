@@ -14,6 +14,7 @@
 from __future__ import annotations
 import json, sqlite3, time
 from pathlib import Path
+OUTLIER_GUARD = os.environ.get('PAPER_AB_OUTLIER_GUARD', '1') != '0'
 
 DATA = Path('/var/lib/meme-radar')
 AB_DB = DATA / 'paper_trade_ab.sqlite'
@@ -459,6 +460,11 @@ def run(matches, now=None, verbose=True):
                 closed += 1
             continue
         if entry <= 0: continue
+        if OUTLIER_GUARD and price and price > 0:
+            _eff_liq = max(float(p['liquidity_usd'] or 0), float(p['onchain_liq'] or 0))
+            _lp = float(p['last_price'] or 0)
+            if ((price / entry) > 200.0 and _eff_liq < 50_000) or (_lp > 0 and (price / _lp) > 25.0 and _eff_liq < 30_000):
+                continue
         peak = max(p['peak'], price)
         db.execute('UPDATE positions SET peak=?, last_price=?, last_at=? WHERE key=?',
                    (peak, price, now, p['key']))
@@ -639,10 +645,10 @@ def report():
     cl_d = [r['realized'] for r in rows_d if r['closed'] and r['realized'] is not None]
     print(f'  D 臂({MARK_D}): 共 {len(rows_d)} 笔 | 已平 {len(cl_d)}')
     rows_e = db.execute('SELECT * FROM positions WHERE mark=?', (MARK_E,)).fetchall()
-    cl_e = [r['realized'] for r in rows_e if r['closed'] and r['realized'] is not None]
+    cl_e = [r['realized'] for r in rows_e if r['closed'] and r['realized'] is not None and r['realized'] <= 500.0]
     print(f'  E 臂({MARK_E}): 共 {len(rows_e)} 笔 | 已平 {len(cl_e)}')
     rows_f = db.execute('SELECT * FROM positions WHERE mark=?', (MARK_F,)).fetchall()
-    cl_f = [r['realized'] for r in rows_f if r['closed'] and r['realized'] is not None]
+    cl_f = [r['realized'] for r in rows_f if r['closed'] and r['realized'] is not None and r['realized'] <= 500.0]
     print(f'  F 臂({MARK_F}): 共 {len(rows_f)} 笔 | 已平 {len(cl_f)}')
     for _lbl, _cl in (('B', cl_b), ('C', cl_c), ('D', cl_d), ('E', cl_e), ('F', cl_f)):
         if _cl:

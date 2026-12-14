@@ -220,16 +220,29 @@ def compose_scan():
     # 2026-11-21：名单不截断 —— 前 3 名挂 $cashtag（广场单帖上限 3 个，超出报 220095），
     # 其余原样符号列出。此前 sa[:3] 让第 4 名以后的候选在帖子里完全消失，
     # 与 Telegram 每日摘要（全量候选）口径不一致。
-    picks = sa
-    _n_tag = 3
-    # 变体池：按当天数据特征（个数 / 控盘度差异）选结构，避免每次千篇一律。
-    # n>=3 时 pick 只会给清单/对比/观察/递进/失效条件型，均能渲染全量。
+    sa.sort(key=lambda x: (-x.get('rec_score', x.get('demon_score', 0)), -x.get('oi_notional', 0)))
+    picks = sa[:8]
+    # 变体池：严格把最多 3 个黄金 $cashtag 名额分配给前 3 个可交易 ASCII 标的(跳过中文/无效标，防报 220095 亦不浪费内容挖矿位)
     _pv = _pv_mod()
-    _p = [{'symbol': (safe_cashtag(x['symbol'], x.get('address')) if i < _n_tag
-                      else str(x['symbol'])),
-           'conc': x['cleaned_top10'] * 100,
-           'oi': x['oi_notional'] / 1e6} for i, x in enumerate(picks)]
-    _spread = ((_p[0]['conc'] - _p[-1]['conc']) / 100) if len(_p) > 1 else 0.0
+    _p = []
+    _tags_used = 0
+    for x in picks:
+        _raw_sym = str(x['symbol'])
+        _cand = safe_cashtag(_raw_sym, x.get('address'))
+        if _tags_used < 3 and _cand.startswith('$'):
+            _sym_disp = _cand
+            _tags_used += 1
+        else:
+            _sym_disp = _raw_sym
+        _p.append({
+            'symbol': _sym_disp,
+            'conc': x['cleaned_top10'] * 100,
+            'oi': x['oi_notional'] / 1e6,
+            'tag': x.get('rec_tag', ''),
+            'oimc': round((x.get('oi_mc_ratio') or 0) * 100),
+            'lo14': x.get('from_lo14'),
+        })
+    _spread = ((max(x['conc'] for x in _p) - min(x['conc'] for x in _p)) / 100) if len(_p) > 1 else 0.0
     _vid = _pv.pick('square_scan', n=len(_p), spread=_spread)
     head, items, tail = _pv.alpha_pool(_vid, _p)
     print(f"  [变体] 广场观察池 -> V{_vid} (n={len(_p)}, spread={_spread:.2f})")
@@ -315,6 +328,10 @@ SIGNAL_TITLE = {
     '止盈1': '💰 第一档止盈',
     '止盈2': '💰 第二档止盈',
     '持仓': '📈 持仓异动',
+    '抢筹共振': '🔥 抢筹共振点火',
+    '放量突破': '🚀 放量破14日新高',
+    '逼空点火': '⚡ 逼空燃料点火',
+    '链上净买': '🐋 币安链上净买',
 }
 
 
@@ -414,6 +431,84 @@ def _signal_body(ev, tag):
             "持仓先动，价格后动 ——\n"
             "\n"
             "你盯过这个信号吗？👇"
+        )
+
+    if kind == '抢筹共振':
+        oi = _num(ev.get('oi'))
+        oi_chg = _num(ev.get('oi_chg'))
+        vr = _num(ev.get('vol_ratio'))
+        t10 = _num(ev.get('top10'))
+        if oi is None or oi_chg is None or vr is None:
+            return None
+        t10_line = f"大户控盘 {t10 * 100:.0f}%\n" if t10 is not None else ''
+        return (
+            f"{tag} 持仓暴增 {oi_chg * 100:+.0f}%\n"
+            f"成交放量 {vr:.1f}x\n"
+            "\n"
+            f"合约持仓已到 {oi / 1e6:.1f}M\n"
+            f"{t10_line}"
+            "\n"
+            "我盯的信号里\n"
+            "放量抢筹最容易起主升\n"
+            "\n"
+            "这波启动你会跟进吗？👇"
+        )
+
+    if kind == '放量突破':
+        chg = _num(ev.get('chg24h'))
+        vr = _num(ev.get('vol_ratio'))
+        t10 = _num(ev.get('top10'))
+        if chg is None or vr is None:
+            return None
+        t10_line = f"筹码控盘 {t10 * 100:.0f}%\n" if t10 is not None else ''
+        return (
+            f"{tag} 放量 {vr:.1f}x\n"
+            "刚破 14 日新高\n"
+            "\n"
+            f"24h 涨幅 {chg:+.1f}%\n"
+            f"{t10_line}"
+            "\n"
+            "我盯的高控盘池子里\n"
+            "破前高往往不回头\n"
+            "\n"
+            "这根突破能走多远？👇"
+        )
+
+    if kind == '逼空点火':
+        fr = _num(ev.get('fr'))
+        fi_h = ev.get('fi_h') or 8
+        oi = _num(ev.get('oi'))
+        if fr is None or oi is None:
+            return None
+        fi_line = "费率已缩成 1h 结算\n" if int(fi_h) == 1 else f"合约持仓 {oi / 1e6:.1f}M\n"
+        return (
+            f"{tag} 费率 {fr * 100:+.3f}%\n"
+            "正在逼空点火\n"
+            "\n"
+            f"{fi_line}"
+            "\n"
+            "我盯的是空头燃料\n"
+            "高控盘遇负费率最猛\n"
+            "\n"
+            "空头扛得住这波吗？👇"
+        )
+
+    if kind == '链上净买':
+        net4h = _num(ev.get('net4h'))
+        oi = _num(ev.get('oi'))
+        if net4h is None or oi is None:
+            return None
+        net_s = f"+{net4h / 1e6:.2f}M" if net4h >= 1e6 else f"+{net4h / 1e3:.0f}K"
+        return (
+            f"{tag} 4h 链上净买 {net_s}U\n"
+            "币安买盘已站上成本\n"
+            "\n"
+            f"合约持仓 {oi / 1e6:.1f}M\n"
+            "\n"
+            "我实测过 Alpha 资金流\n"
+            "链上先买往往合约后跟\n"
+            "\n"
+            "这次聪明钱押对了吗？👇"
         )
 
     return None

@@ -113,71 +113,76 @@ def pick(column, n=0, spread=0.0, has_anomaly=False):
 # ============================================================
 
 def alpha_pool(vid, picks, n_smart=None, threads=None):
-    """picks: [{'symbol','conc','oi'}]，conc 是百分数，oi 是百万 USDT。"""
-    syms = [(p['symbol'], p['conc'], p['oi']) for p in picks]
+    """picks: [{'symbol','conc','oi', optional 'tag','oimc','lo14'}]，conc 是百分数，oi 是百万 USDT。"""
+    syms = [(p['symbol'], p['conc'], p['oi'], p.get('tag', ''), p.get('oimc'), p.get('lo14')) for p in picks]
     n = len(syms)
 
+    def _item(s, c, o, t, lo14, prefix=''):
+        l1 = f"{prefix}{s}" + (f" · {t}" if t else "")
+        l2 = f"控盘{c:.0f}% · 持仓{o:.1f}M" + (f" · 低{lo14:.1f}x" if lo14 else "")
+        return f"{l1}\n{l2}"
+
     if vid == 1:      # 清单型
-        head = f"我扒了全部币安Alpha代币\n只有 {n} 个同时过三道筛"
+        head = f"我扒了全部币安Alpha代币\n今天按推荐度排了前 {n} 个"
         medals = '🥇🥈🥉'
-        items = [f"{medals[i] if i < len(medals) else '·'} {s}  控盘 {c:.0f}%\n合约持仓 {o:.1f}M USDT"
-                 for i, (s, c, o) in enumerate(syms)]
-        tail = ("三道筛: 已上合约 · 未上现货 · 大户控盘≥60%\n"
-                "现货上市前, 是资金布局的窗口\n\n"
-                f"这 {n} 个你先看哪个? 👇\n#BinanceAlpha")
+        items = [_item(s, c, o, t, lo14, (medals[i] + ' ') if i < len(medals) else f"{i+1}. ")
+                 for i, (s, c, o, t, _, lo14) in enumerate(syms)]
+        tail = ("全链筛: 合约 · 未上现货 · 高控盘+低位挤压\n"
+                "排前面的兼顾筹码集中与赔率\n\n"
+                f"这 {n} 个你先盯哪一个? 👇\n#BinanceAlpha")
 
     elif vid == 2:    # 聚焦型
-        s, c, o = syms[0]
-        head = "今天整个 Alpha 池\n只有这一个同时满足三条"
-        items = [f"{s}  控盘 {c:.0f}%\n合约持仓 {o:.1f}M USDT"]
-        tail = ("我盯的三道筛里最难的是「未上现货」\n"
+        s, c, o, t, _, lo14 = syms[0]
+        head = "今天整个 Alpha 池\n只有这一个排在最前"
+        items = [_item(s, c, o, t, lo14)]
+        tail = ("我盯的硬条件是「未上现货」\n"
                 "—— 意味着还有布局窗口\n\n"
                 "你盯过这类标的吗? 👇\n#BinanceAlpha")
 
     elif vid == 3:    # 对比型
-        hi, lo = syms[0], syms[-1]
-        gap = hi[1] - lo[1]
-        head = f"今天这 {n} 个币\n控盘度差了 {gap:.0f} 个百分点"
-        items = [f"{s}  控盘 {c:.0f}%" for s, c, _ in syms]
-        tail = ("我盯的是集中度\n"
-                "同样过了三道筛, 但筹码集中度完全不同\n\n"
-                "集中度高不等于会涨, 只是筹码更稳\n\n"
-                "你会先看哪个? 👇\n#BinanceAlpha")
+        hi = max(c for _, c, _, _, _, _ in syms)
+        lo = min(c for _, c, _, _, _, _ in syms)
+        gap = max(0.0, hi - lo)
+        head = f"今天这 {n} 个重点标的\n控盘度差了 {gap:.0f} 个百分点"
+        items = [_item(s, c, o, t, None) for s, c, o, t, _, _ in syms]
+        tail = ("我盯的是控盘和位置\n"
+                "同样过筛，挤压和涨幅差很多\n\n"
+                "高控盘+低位蓄势我放最前\n\n"
+                "你会先看哪一个? 👇\n#BinanceAlpha")
 
     elif vid == 4:    # 悬念型
-        s, c, o = syms[0]
+        s, c, o, t, _, lo14 = syms[0]
         head = "有个 Alpha 币持仓在涨\n但我没放进今天的池子"
-        items = [f"{s}  控盘 {c:.0f}%\n持仓 {o:.1f}M USDT"]
+        items = [_item(s, c, o, t, lo14)]
         tail = ("原因是它已经上现货了\n"
                 "—— 布局窗口过了\n\n"
                 "我的筛选里「未上现货」是硬条件\n\n"
                 "你觉得这个条件该不该留? 👇\n#BinanceAlpha")
 
     elif vid == 5:    # 观察型
-        head = f"今天 Alpha 池比较安静\n只有 {n} 个过筛"
-        items = [f"{s}  控盘 {c:.0f}%" for s, c, _ in syms]
-        tail = ("我盯的池子没有新面孔\n"
-                "和前几天差不多\n\n"
-                "这种时候我不发新东西也行\n\n"
-                "你更想看哪种? 👇\n#BinanceAlpha")
+        head = f"今天 Alpha 池比较安静\n只挑出 {n} 个重点跟踪"
+        items = [_item(s, c, o, t, None) for s, c, o, t, _, _ in syms]
+        tail = ("我盯的池子变化不大\n"
+                "重点看前排低位高挤压\n\n"
+                "等放量信号再顺势看\n\n"
+                "你更想盯哪一只? 👇\n#BinanceAlpha")
 
-    elif vid == 6:    # 递进型 —— 按确定性排序，并说明排序逻辑
-        rows = [f"{i}. {s}  控盘 {c:.0f}%\n持仓 {o:.1f}M USDT"
-                for i, (s, c, o) in enumerate(syms, 1)]
-        head = f"这 {n} 个不是一样的\n我按把握大小排了序"
-        items = rows
-        tail = ("排在前面的, 控盘更集中\n"
-                "把握大不等于会涨, 只是筹码更稳\n\n"
-                "我会先盯第一个\n\n"
-                "你会怎么排? 👇\n#BinanceAlpha")
+    elif vid == 6:    # 递进型
+        head = f"这 {n} 个我按推荐度排了序\n低位高挤压排在最前"
+        items = [_item(s, c, o, t, lo14, f"{i}. ")
+                 for i, (s, c, o, t, _, lo14) in enumerate(syms, 1)]
+        tail = ("我优先盯高控盘+未暴涨的标的\n"
+                "筹码越集中，启动弹性越强\n\n"
+                "排在后面的多半已拉高\n\n"
+                "你会按什么顺序看? 👇\n#BinanceAlpha")
 
-    else:             # 7 失效条件型 —— 诚实给「什么情况下逻辑不成立」
-        items = [f"{s}  控盘 {c:.0f}%" for s, c, _ in syms]
-        head = f"这 {n} 个同时过了筛\n但逻辑会失效"
+    else:             # 7 失效条件型
+        items = [_item(s, c, o, t, None) for s, c, o, t, _, _ in syms]
+        head = f"这 {n} 个重点推荐标的\n触碰两个条件就踢出"
         tail = ("两种情况我会把它们划掉:\n"
-                "① 现货一上, 布局窗口就没了\n"
-                "② 大户控盘掉到 60% 以下\n\n"
-                "所以我每天重筛一遍\n\n"
+                "① 现货一上，窗口就结束\n"
+                "② 控盘跌破60%或量能枯竭\n\n"
+                "所以我每小时重算排序\n\n"
                 "你会设什么退出条件? 👇\n#BinanceAlpha")
 
     return head, items, _retag(tail, vid, 'alpha')

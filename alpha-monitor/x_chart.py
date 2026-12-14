@@ -69,7 +69,11 @@ def chart_scan(name='scan.png', watermark=None):
         m = json.loads(Path('/var/lib/demon-radar/matches.json').read_text())
     except Exception:
         return None
-    sa = [x for x in m if x.get('tier') in ('S', 'A')][:3]
+    _sa_all = [x for x in m if x.get('tier') in ('S', 'A')]
+    _sa_all.sort(key=lambda x: (-x.get('rec_score', x.get('demon_score', 0)), -x.get('oi_notional', 0)))
+    # 与广场前 3 个 $cashtag 保持同一批推荐 TOP3（优先 ASCII 可点击币种）
+    _ascii = [x for x in _sa_all if str(x.get('symbol', '')).isascii() and str(x.get('symbol', '')).isalnum()]
+    sa = (_ascii[:3] if len(_ascii) >= 3 else _sa_all[:3])
     if not sa:
         return None
     names = [x['symbol'] for x in sa]
@@ -77,7 +81,7 @@ def chart_scan(name='scan.png', watermark=None):
     oi = [x['oi_notional'] / 1e6 for x in sa]
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 4.2), facecolor=BG)
-    fig.suptitle('Alpha妖币观察池 TOP3 · 大户控盘与合约持仓', color=FG, fontsize=14, y=0.98)
+    fig.suptitle('Alpha妖币推荐 TOP3 · 控盘度与合约持仓', color=FG, fontsize=14, y=0.98)
 
     bars = ax1.barh(names[::-1], conc[::-1], color=[GOLD, '#d29922', '#9e6a03'][::-1], height=0.55)
     ax1.set_xlim(0, 100)
@@ -96,7 +100,7 @@ def chart_scan(name='scan.png', watermark=None):
                  va='center', ha='left', color=FG, fontsize=11)
     ax2.set_xlim(0, max(oi) * 1.25)
 
-    fig.text(0.01, 0.01, '三道筛：已上合约 · 未上现货 · 大户控盘≥60%',
+    fig.text(0.01, 0.01, '全链筛：已上合约 · 未上现货 · 币安链上控盘 · 高OI/MC',
              color=MUTED, fontsize=9.5)
     return _save(fig, name, watermark)
 

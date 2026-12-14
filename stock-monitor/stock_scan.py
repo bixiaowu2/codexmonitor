@@ -21,6 +21,9 @@ DATA = Path('/var/lib/stock-radar')
 MATCHES = DATA / 'stock_matches.json'
 STATE = DATA / 'scan_state.json'
 SCAN_V2 = os.environ.get('STOCK_SCAN_V2', '1') != '0'
+SCAN_V3 = os.environ.get('STOCK_SCAN_V3', '1') != '0'
+MAX_S_A = int(os.environ.get('STOCK_MAX_S_A', '8'))
+MAX_S_US = int(os.environ.get('STOCK_MAX_S_US', '5'))
 
 
 # ---------- 钉钉降频 ----------
@@ -216,7 +219,17 @@ def main():
         conc = c['_conc']
         cap = c.get('cap_usd') or 0
         ai_hits = c.get('ai_board_hits') or 0
-        if SCAN_V2:
+        c['_rank'] = round((s or 0) + (conc or 0) * 0.4 + ai_hits * 4.0, 2)
+        if SCAN_V3:
+            if c['_mkt'] == 'A股' and 5e8 <= cap <= 5e9 and (s >= 48 or (s >= 42 and ai_hits >= 2)):
+                c['_tier'] = 'S'
+            elif c['_mkt'] == '美股' and cap >= 5e8 and s >= 55:
+                c['_tier'] = 'S'
+            elif (conc is not None and conc >= 20) or s >= 45:
+                c['_tier'] = 'A'
+            else:
+                c['_tier'] = 'B'
+        elif SCAN_V2:
             if c['_mkt'] == 'A股' and 5e8 <= cap <= 5e9 and (s >= 45 or (s >= 38 and ai_hits >= 2)):
                 c['_tier'] = 'S'
             elif (conc is not None and conc >= 20) or s >= 45:
@@ -230,9 +243,15 @@ def main():
                 c['_tier'] = 'A'
             else:
                 c['_tier'] = 'B'
+    if SCAN_V3:
+        for _mkt_cap, _lim in (('A股', MAX_S_A), ('美股', MAX_S_US)):
+            _ms = sorted([c for c in cands if c['_mkt'] == _mkt_cap and c['_tier'] == 'S'], key=lambda x: -x['_rank'])
+            for _ex in _ms[_lim:]:
+                _ex['_tier'] = 'A'
     sa = [c for c in cands if c['_tier'] in ('S', 'A')]
-    sa.sort(key=lambda c: (-(c['_conc'] if c['_conc'] is not None else -1), -(c['_score'] or 0)))
-    s_tier = [{'symbol': c.get('symbol'), 'name': c.get('name'), 'conc': c['_conc'], 'tier': 'S'} for c in sa if c['_tier'] == 'S']
+    sa.sort(key=lambda c: (-c.get('_rank', 0), -(c['_conc'] if c['_conc'] is not None else -1), -(c['_score'] or 0)))
+    s_tier = [{'symbol': c.get('symbol'), 'name': c.get('name'), 'conc': c['_conc'], 'tier': 'S',
+               'market': c['_mkt'], 'score': c['_score'], 'rank': c['_rank']} for c in sa if c['_tier'] == 'S']
     prev = {}
     pf = MATCHES.with_suffix('.prev.json')
     if pf.exists():
@@ -240,13 +259,17 @@ def main():
             prev = {x['symbol']: x for x in json.loads(pf.read_text())}
         except Exception:
             pass
-    if SCAN_V2:
+    if SCAN_V2 or SCAN_V3:
         a_cands = [c for c in cands if c['_mkt'] == 'A股']
         a_all_stale = bool(a_cands) and all(not c.get('fresh', False) for c in a_cands)
         if a_all_stale and not any(str(x.get('symbol', '')).endswith(('.SS', '.SZ')) for x in s_tier):
+            _kept = 0
             for sym, item in prev.items():
                 if str(sym).endswith(('.SS', '.SZ')):
                     s_tier.append(item)
+                    _kept += 1
+                    if SCAN_V3 and _kept >= MAX_S_A:
+                        break
     MATCHES.write_text(json.dumps(s_tier, ensure_ascii=False, indent=2))
     # 2026-10-25 补度量: 每天归档一份 S 级名单。stock_matches.json 每天被覆盖、只留一份 .prev.json,
     # 于是「S 级是否比非 S 级好」只能用**今天的名单**去回溯评估 → 前视污染。
@@ -266,24 +289,36 @@ def main():
     pf.write_text(json.dumps(s_tier, ensure_ascii=False))
 
     header = f'📈 股票 S级候选 @ {ts}'
-    cond = ("条件(v2): A股5-50亿美元中盘正Alpha主线(score≥45 或 score≥38且AI≥2板块, 休市保留上日A股); 港/美股仅作A/B观察池"
-            if SCAN_V2 else
-            "条件: 真实大股东控盘≥30% 且 score≥50 (A级: 控盘≥20% 或 score≥45); "
-            "A股=akshare十大流通股东(剔除HKSCC/基金/资管/保险); 美股/港股=yfinance内部人持股; "
-            "S级触发启动/回撤/止盈/技术面")
+    cond = (f"条件(v3精选): A股Top{MAX_S_A}(score≥48或AI≥2且≥42) + 美股Top{MAX_S_US}(score≥55); 港股仅静默观察"
+            if SCAN_V3 else
+            ("条件(v2): A股5-50亿美元中盘正Alpha主线(score≥45 或 score≥38且AI≥2板块, 休市保留上日A股); 港/美股仅作A/B观察池"
+             if SCAN_V2 else
+             "条件: 真实大股东控盘≥30% 且 score≥50 (A级: 控盘≥20% 或 score≥45); "
+             "A股=akshare十大流通股东(剔除HKSCC/基金/资管/保险); 美股/港股=yfinance内部人持股; "
+             "S级触发启动/回撤/止盈/技术面"))
     body_lines = [header, cond, '']
+    if SCAN_V3:
+        _top_s = sorted([c for c in sa if c['_tier'] == 'S'], key=lambda x: -x.get('_rank', 0))[:5]
+        if _top_s:
+            body_lines.append('🔥 今日精选推荐 Top 5 (A股/美股高分龙头):')
+            for _i, c in enumerate(_top_s, 1):
+                _cs = f"{c['_conc']:.0f}%" if c.get('_conc') is not None else "?"
+                body_lines.append(f"  {_i}. [{c['_mkt']}] {c.get('name','?')} ({c.get('symbol','?')}) score {c['_score']:.0f} 大股东{_cs}")
+            body_lines.append('')
     MKTS = ['A股', '港股', '美股', '韩股']
     for mk in MKTS:
         group = [c for c in cands if c['_mkt'] == mk]
         if not group:
             continue
-        group.sort(key=lambda c: (-(c['_conc'] if c['_conc'] is not None else -1), -(c['_score'] or 0)))
+        group.sort(key=lambda c: (-c.get('_rank', 0), -(c['_conc'] if c['_conc'] is not None else -1), -(c['_score'] or 0)))
         s_count = sum(1 for c in group if c['_tier'] == 'S')
         body_lines.append(f"=== {mk} ({len(group)}只候选, {s_count}个S级) ===")
-        for c in group:
+        for c in (group[:10] if SCAN_V3 else group):
             conc = c['_conc']
             conc_s = f"{conc:.1f}%" if conc is not None else "?"
             body_lines.append(f"  [{c['_tier']}] {c.get('name','?')} ({c.get('symbol','?')}) 大股东{conc_s} score {c['_score']:.0f}")
+        if SCAN_V3 and len(group) > 10:
+            body_lines.append(f"  (其余 {len(group)-10} 只略)")
         body_lines.append('')
     full = '\n'.join(body_lines)
     print(full)
@@ -304,12 +339,22 @@ def main():
             diff.append('🆕 新增S级\n' + _by_mkt([(cur[x]['name'], market_of(cur[x].get('symbol', '')))
                                                  for x in sorted(new)]))
         if gone:
-            diff.append('🚪 退出\n' + _by_mkt([(g, market_of(
-                next((c.get('symbol', '') for c in sa if c.get('name') == g), ''))) for g in gone]))
+            diff.append('🚪 退出\n' + _by_mkt([
+                (prev.get(g, {}).get('name') or g, market_of(g)) for g in sorted(gone)
+            ]))
         body = header + '\n\n' + '\n\n'.join(diff)
-        if sa:
-            body += '\n\n📌 当前S级 (' + str(len(sa)) + '只)\n' + _by_mkt(
-                [(c.get('name', ''), market_of(c.get('symbol', ''))) for c in sa])
+        _s_only = [c for c in sa if c['_tier'] == 'S'] if SCAN_V3 else sa
+        if _s_only:
+            if SCAN_V3:
+                _s_top = sorted(_s_only, key=lambda x: -x.get('_rank', 0))[:5]
+                body += '\n\n🔥 精选 Top 5\n' + '\n'.join(
+                    f"  {i}. [{c['_mkt']}] {c.get('name','?')}({c.get('symbol','?')}) score {c['_score']:.0f} 大股东{c['_conc']:.0f}%"
+                    if c.get('_conc') is not None else
+                    f"  {i}. [{c['_mkt']}] {c.get('name','?')}({c.get('symbol','?')}) score {c['_score']:.0f}"
+                    for i, c in enumerate(_s_top, 1)
+                )
+            body += '\n\n📌 当前S级 (' + str(len(_s_only)) + '只)\n' + _by_mkt(
+                [(c.get('name', ''), market_of(c.get('symbol', ''))) for c in _s_only])
         notify(env, body)
         state['last_notify'] = time.time()
     elif time.time() - state.get('last_notify', 0) >= 24 * 3600:

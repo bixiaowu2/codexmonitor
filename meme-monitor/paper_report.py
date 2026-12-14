@@ -16,6 +16,7 @@ DATA = Path('/var/lib/meme-radar')
 DB = DATA / 'paper_trade.sqlite'
 MARK = DATA / 'paper_reported.json'
 TARGET = int(os.environ.get('PAPER_TARGET', '20'))
+OUTLIER_MAX_REALIZED = float(os.environ.get('PAPER_OUTLIER_MAX_REALIZED', '500.0'))
 
 
 def tg_send(text):
@@ -46,9 +47,19 @@ def build_report():
         return None
     # 按**平仓时间**排序(取该笔最后一笔 fill 的 at), 才是真实的收益曲线
     timed = []
+    dirty_outliers = 0
     for r in rows:
+        rz = r['realized']
+        if rz is None:
+            continue
+        if rz > OUTLIER_MAX_REALIZED:
+            dirty_outliers += 1
+            continue
         row = db.execute('SELECT MAX(at) FROM fills WHERE key=?', (r['key'],)).fetchone()
-        timed.append((row[0] or r['opened'], r['realized']))
+        timed.append((row[0] or r['opened'], rz))
+    if not timed:
+        db.close()
+        return None
     timed.sort()
     rets = sorted(x for _, x in timed)
     n = len(rets)
@@ -77,7 +88,7 @@ def build_report():
          else '❌ 期望值不为正 —— 不建议接真钱'),
         '',
         f'规则: 止损-50% · TP1 2x · TP2 5x · 剩余回撤30%',
-        f'未平仓 {opens} 笔',
+        f'未平仓 {opens} 笔' + (f'（已剔除脏价异常 {dirty_outliers} 笔）' if dirty_outliers else ''),
     ]
     return '\n'.join(lines)
 

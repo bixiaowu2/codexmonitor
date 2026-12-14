@@ -208,7 +208,8 @@ MC_CEIL_A = 20e6
 
 try:
     import sys as _sys
-    _sys.path.insert(0, '/opt/alpha-radar')
+    if '/opt/alpha-radar' not in _sys.path:
+        _sys.path.append('/opt/alpha-radar')
     import web3_client as _w3
 except Exception:
     _w3 = None
