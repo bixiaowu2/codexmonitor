@@ -85,11 +85,15 @@ LEDGER = Path('/var/lib/content-queue/video-requests/chat/square-log.md')
 _CST = datetime.timezone(datetime.timedelta(hours=8))
 
 
-def _log_ledger(kind, out, note=''):
-    """发成功后登记台账。失败不记 —— 记了却没发出去比不记更糟。"""
+def _extract_post_id(out):
     import re as _re
     m = _re.search(r'id[=:\s]+([0-9]{10,})', out or '', _re.I)
-    pid = m.group(1) if m else '?'
+    return m.group(1) if m else '?'
+
+
+def _log_ledger(kind, out, note=''):
+    """发成功后登记台账。失败不记 —— 记了却没发出去比不记更糟。"""
+    pid = _extract_post_id(out)
     now = datetime.datetime.now(_CST).strftime('%Y-%m-%d %H:%M')
     line = (f'{now} CST | 服务器脚本(square_publish --{kind}) | {note} | '
             f'id={pid} | 活动贴：否\n')
@@ -102,31 +106,68 @@ def _log_ledger(kind, out, note=''):
         print(f'  ⚠️ 台账登记失败({type(e).__name__}) —— 请手动补记 id={pid}')
 
 
-def post_text(text, title=None):
+def _sc_mod():
+    """加载合规闸门模块。"""
+    if '/opt/alpha-radar' not in sys.path:
+        sys.path.insert(0, '/opt/alpha-radar')
+    import square_compliance
+    return square_compliance
+
+
+def _compliance_gate(text, images=None, kind='post', symbol='', signal_kind='', do_quota=True):
+    sc = _sc_mod()
+    if not sc.is_strict():
+        return True, []
+    ok, reasons = sc.validate_post(text, images=images, kind=kind)
+    if do_quota:
+        q_ok, q_reason = sc.check_quota(kind=kind, symbol=symbol, signal_kind=signal_kind)
+        if not q_ok:
+            reasons.append(q_reason)
+            ok = False
+    if not ok:
+        print(f'[COMPLIANCE SKIP · {kind}] {"; ".join(reasons)}')
+        sc.log_skipped(kind, reasons, text)
+    return ok, reasons
+
+
+def _publish_checked(script, args, text, images=None, kind='post',
+                     symbol='', signal_kind='', label='帖子'):
+    ok, reasons = _compliance_gate(
+        text, images=images, kind=kind, symbol=symbol, signal_kind=signal_kind, do_quota=True
+    )
+    if not ok:
+        return 0, 'SKIPPED: ' + '; '.join(reasons)
     import post_style as _ps
     for _w in _ps.audit(text, platform='square'):
         print(f'[风格告警·square] {_w}')
+    code, out = run_script(script, args)
+    if 'Success' in (out or ''):
+        pid = _extract_post_id(out)
+        try:
+            _sc_mod().record_posted(kind=kind, symbol=symbol, signal_kind=signal_kind, post_id=pid)
+        except Exception:
+            pass
+        _relay_square(text, label)
+    else:
+        _relay_fail(label, out)
+    return code, out
+
+
+def post_text(text, title=None, kind='post', symbol='', signal_kind=''):
     args = ['--text', text]
     if title:
         args += ['--title', title]
-    code, out = run_script('post-text.mjs', args)
-    if 'Success' in (out or ''):
-        _relay_square(text)
-    else:
-        _relay_fail('帖子', out)
-    return code, out
+    return _publish_checked(
+        'post-text.mjs', args, text, images=None,
+        kind=kind, symbol=symbol, signal_kind=signal_kind, label='帖子'
+    )
 
 
-def post_image(text, images):
-    import post_style as _ps
-    for _w in _ps.audit(text, platform='square'):
-        print(f'[风格告警·square] {_w}')
-    code, out = run_script('post-image.mjs', ['--text', text, '--images', ','.join(images)])
-    if 'Success' in (out or ''):
-        _relay_square(text, '图文帖')
-    else:
-        _relay_fail('图文帖', out)
-    return code, out
+def post_image(text, images, kind='post', symbol='', signal_kind=''):
+    return _publish_checked(
+        'post-image.mjs', ['--text', text, '--images', ','.join(images)],
+        text, images=images, kind=kind, symbol=symbol, signal_kind=signal_kind, label='图文帖'
+    )
 
 
 def cashtag(symbol):
@@ -182,13 +223,48 @@ def alpha_contracts():
     return out
 
 
-def safe_cashtag(symbol, contract):
-    """只有**合约地址**对得上币安 Alpha 名录时才加 $; 否则原样返回符号。
-    (仅按 ticker 判断是不够的 —— 同名不同币太常见。)"""
+def safe_cashtag(symbol, contract=None, futures_sym=None):
+    """内容挖矿硬核对：必须在币安现货/合约真实 TRADING，且经合约地址或合约交易对确认归属才加 $。"""
+    raw = str(symbol or '').strip()
+    tag = cashtag(raw)
+    if not tag.startswith('$'):
+        return raw
+    sc = _sc_mod()
+    bases = sc.binance_tradable_bases()
+    sym_u = tag[1:]
+    if not bases or sym_u not in bases or sym_u in sc.STABLE_ONLY_TAGS:
+        return raw
     ca = str(contract or '').strip().lower()
     if ca and ca in alpha_contracts():
-        return cashtag(symbol)
-    return str(symbol or '')
+        return tag
+    fut = str(futures_sym or '').strip().upper()
+    if fut and fut.endswith('USDT'):
+        return tag
+    return raw
+
+
+def _inline_square_topic(text, topic='#BinanceAlpha'):
+    """币安广场话题解析铁则（见 CAMPAIGN.md 2026-10-22 实证）：
+    单独吊在文末的纯 #话题 行不会解析（仅显示黑字）；嵌在首行行内且后跟文字才会变黄进入话题流。
+    """
+    import re as _re
+    cleaned = []
+    for line in str(text or '').splitlines():
+        s = line.strip()
+        words = [w for w in s.split() if w]
+        if words and all(w.startswith(('#', '＃')) for w in words):
+            continue
+        cleaned.append(line)
+    body = _re.sub(r'\n{3,}', '\n\n', '\n'.join(cleaned)).strip()
+    if not body:
+        return body
+    lines = body.splitlines()
+    for i, ln in enumerate(lines):
+        if ln.strip():
+            if not ln.lstrip().startswith(topic):
+                lines[i] = f'{topic} {ln.lstrip()}'
+            break
+    return '\n'.join(lines)
 
 
 def _pv_mod():
@@ -214,26 +290,29 @@ def compose_scan():
         import sys
         sys.path.insert(0, '/opt/alpha-radar')
         import x_chart
-        chart = x_chart.chart_scan()
+        chart = x_chart.chart_scan(watermark=x_chart.SQUARE_WATERMARK)
     except Exception:
         chart = None
-    # 2026-11-21：名单不截断 —— 前 3 名挂 $cashtag（广场单帖上限 3 个，超出报 220095），
-    # 其余原样符号列出。此前 sa[:3] 让第 4 名以后的候选在帖子里完全消失，
-    # 与 Telegram 每日摘要（全量候选）口径不一致。
     sa.sort(key=lambda x: (-x.get('rec_score', x.get('demon_score', 0)), -x.get('oi_notional', 0)))
     picks = sa[:8]
-    # 变体池：严格把最多 3 个黄金 $cashtag 名额分配给前 3 个可交易 ASCII 标的(跳过中文/无效标，防报 220095 亦不浪费内容挖矿位)
     _pv = _pv_mod()
+    _cands = [
+        safe_cashtag(str(x['symbol']), x.get('address'), futures_sym=x.get('futures'))
+        for x in picks
+    ]
+    _valid_idxs = [i for i, c in enumerate(_cands) if c.startswith('$')]
+    if not _valid_idxs:
+        return None, []
+    # 2+1 内容挖矿黄金分配：前2名给推荐度最高标的，第3名给剩余里 OI 最高的热门活跃合约币
+    _chosen = set(_valid_idxs[:2])
+    _rest_idxs = [i for i in _valid_idxs if i not in _chosen]
+    if _rest_idxs:
+        _top_oi_idx = max(_rest_idxs, key=lambda i: _oi(picks[i]))
+        _chosen.add(_top_oi_idx)
+    _tags_used = len(_chosen)
     _p = []
-    _tags_used = 0
-    for x in picks:
-        _raw_sym = str(x['symbol'])
-        _cand = safe_cashtag(_raw_sym, x.get('address'))
-        if _tags_used < 3 and _cand.startswith('$'):
-            _sym_disp = _cand
-            _tags_used += 1
-        else:
-            _sym_disp = _raw_sym
+    for i, x in enumerate(picks):
+        _sym_disp = _cands[i] if i in _chosen else str(x['symbol'])
         _p.append({
             'symbol': _sym_disp,
             'conc': x['cleaned_top10'] * 100,
@@ -245,12 +324,28 @@ def compose_scan():
     _spread = ((max(x['conc'] for x in _p) - min(x['conc'] for x in _p)) / 100) if len(_p) > 1 else 0.0
     _vid = _pv.pick('square_scan', n=len(_p), spread=_spread)
     head, items, tail = _pv.alpha_pool(_vid, _p)
-    print(f"  [变体] 广场观察池 -> V{_vid} (n={len(_p)}, spread={_spread:.2f})")
-    tail += ("\n\n带 $ 的币种可点击看实时行情与合约数据。\n"
-             "数据筛选, 不构成投资建议。")
-    text = ps.compose(head, items, tail, limit=2000)
+    print(f"  [变体] 广场观察池 -> V{_vid} (n={len(_p)}, tags={_tags_used}, spread={_spread:.2f})")
+    tail += ("\n\n评论区留你想查控盘度的币，明早优先过雷达\n"
+             "点关注追 11:00 观察池 + 21:00 复盘\n"
+             "数据筛选，不构成投资建议。")
+    text = _inline_square_topic(ps.compose(head, items, tail, limit=2000), '#BinanceAlpha')
     imgs = [str(chart)] if chart and Path(chart).exists() else []
     return text, imgs
+
+
+def _ignition_track_summary():
+    """当近30日盘中信号样本充足(>=5)且有有效命中时，输出客观实盘战绩统计，增强复访信任与关注转化。"""
+    try:
+        d = json.loads((DATA / 'ignition_review.json').read_text(encoding='utf-8'))
+        ov = d.get('overall') or {}
+        n = int(ov.get('n') or 0)
+        hit = int(ov.get('hit_1_25x') or 0)
+        if n < 5 or hit <= 0:
+            return ''
+        rate = hit / n * 100
+        return f"📊 近30日盘中异动实盘记录\n共触发 {n} 次，最高涨超25%占 {rate:.0f}%"
+    except Exception:
+        return ''
 
 
 def compose_review():
@@ -260,22 +355,22 @@ def compose_review():
         b = json.loads((DATA / 'baseline.json').read_text())
     except Exception:
         return None, []
+    import oi_now
+    ups, downs = oi_now.review_moves(b.get('matches', []))
+    if not ups and not downs:
+        return None, []
+    try:
+        cur = json.loads((DATA / 'matches.json').read_text())
+    except Exception:
+        cur = []
+    _meta = {m['symbol']: m for m in cur if m.get('symbol')}
     try:
         import sys
         sys.path.insert(0, '/opt/alpha-radar')
         import x_chart
-        chart = x_chart.chart_review()
+        chart = x_chart.chart_review(watermark=x_chart.SQUARE_WATERMARK)
     except Exception:
         chart = None
-    # 当前持仓取 matches.json（demon-scan 每小时刷新，覆盖 S/A 全档）。
-    # 不能用 track_state.json 的 oi_snap —— demon_track 只跟踪 S 档，
-    # 掉档币的值会冻结在掉档那一刻（AGT 曾因此被写成 -85%）。见 oi_now 注释。
-    import oi_now
-    ups, downs = oi_now.review_moves(b.get('matches', []))
-    # 币安广场单帖 cashtag 服务端上限 3 个(超出报 220095 Coin pair count)。
-    # 变体池不知道这条，所以**先按渲染顺序把 3 个名额分掉**，再交给变体渲染。
-    # 名额顺序：加仓第 1、2 名 → 撤退第 1 名 → 其余（V1 只渲染 ups[:3]，
-    # V2 只渲染 downs[:3]，V3 渲染 ups[:2]+downs[:2]，V5 两边各 3 —— 都不超 3 个）。
     used = 0
     _order = []
     for _k in range(max(len(ups), len(downs))):
@@ -286,35 +381,40 @@ def compose_review():
     _tagged = {'u': {}, 'd': {}}
     for _side, _i in _order:
         _row = ups[_i] if _side == 'u' else downs[_i]
-        _tag = safe_cashtag(_row[0], _row[4])   # 用该币自己的合约地址
+        _info = _meta.get(_row[0], {})
+        _tag = safe_cashtag(_row[0], _row[4] or _info.get('address'), futures_sym=_info.get('futures'))
         if _tag.startswith('$') and used < 3:
             used += 1
             _tagged[_side][_i] = _tag
     _u4 = [(_tagged['u'].get(i) or r[0], r[1], r[2], r[3]) for i, r in enumerate(ups)]
     _d4 = [(_tagged['d'].get(i) or r[0], r[1], r[2], r[3]) for i, r in enumerate(downs)]
-    # 变体池：按当天形状（有进有出 / 单边 / 平稳）选结构，并排除上次用过的
     _pv = _pv_mod()
     _vid, head, items, tail = _pv.alpha_review(_u4, _d4)
-    print(f"  [变体] 广场复盘 -> V{_vid} (加仓{len(ups)} 撤退{len(downs)})")
-    try:
-        cur = json.loads((DATA / 'matches.json').read_text())
-    except Exception:
-        cur = []
+    print(f"  [变体] 广场复盘 -> V{_vid} (加仓{len(ups)} 撤退{len(downs)} tags={used})")
     if cur:
-        pool = ["📌 当前观察池"]
-        for m in cur:   # 2026-11-21：不再截前 5 —— 全量列出，和 Telegram 摘要一致
-            cand = safe_cashtag(m['symbol'], m.get('address'))
+        cur_top = [x for x in cur if x.get('tier') in ('S', 'A')] or list(cur)
+        cur_top.sort(key=lambda x: (-x.get('rec_score', x.get('demon_score', 0)), -_oi(x)))
+        pool = ["📌 当前观察池(TOP8)"]
+        for m in cur_top[:8]:
+            cand = safe_cashtag(m['symbol'], m.get('address'), futures_sym=m.get('futures'))
             if cand.startswith('$'):
                 if used >= 3:
-                    cand = m['symbol']      # 名额用完, 退回纯符号
+                    cand = m['symbol']
                 else:
                     used += 1
             ct = m.get('cleaned_top10')
             ct_s = f"  控盘 {ct*100:.0f}%" if ct else ''
             pool.append(f"{cand}  持仓 {_oi(m)/1e6:.1f}M USDT{ct_s}")
         items.append('\n'.join(pool))
-    tail += "\n\n明天早帖给新的观察池。\n数据筛选, 不构成投资建议。"
-    text = ps.compose(head, items, tail, limit=2000)
+    if used == 0:
+        return None, []
+    _ig_sum = _ignition_track_summary()
+    if _ig_sum:
+        items.append(_ig_sum)
+    tail += ("\n\n带 $ 可看实时盘口，留币名明早帮查。\n"
+             "点关注追每日 11:00 观察池与盘中异动。\n"
+             "数据筛选，不构成投资建议。")
+    text = _inline_square_topic(ps.compose(head, items, tail, limit=2000), '#BinanceAlpha')
     imgs = [str(chart)] if chart and Path(chart).exists() else []
     return text, imgs
 
@@ -514,41 +614,61 @@ def _signal_body(ev, tag):
     return None
 
 
-def compose_signal(ev):
-    """把 demon-track 的信号事件转成广场帖(带 cashtag + 走势图)。
+SIGNAL_CHART_META = {
+    '启动': ('启动信号触发', '启动 ≠ 上涨，只说明资金费率转负'),
+    '回撤': ('回撤预警', '短线回撤仅作风险观察，不构成投资建议'),
+    '止盈1': ('第一档止盈', '分批纪律信号 · 数据筛选不构成投资建议'),
+    '止盈2': ('第二档止盈', '分批纪律信号 · 数据筛选不构成投资建议'),
+    '持仓': ('持仓异动', '合约持仓增速信号 · 数据筛选不构成投资建议'),
+    '抢筹共振': ('抢筹共振点火', '高控盘量仓共振 · 数据筛选不构成投资建议'),
+    '放量突破': ('放量破14日新高', '量价突破信号 · 数据筛选不构成投资建议'),
+    '逼空点火': ('逼空燃料点火', '负费率挤压观察 · 数据筛选不构成投资建议'),
+    '链上净买': ('币安链上净买', '链上净买流观察 · 数据筛选不构成投资建议'),
+}
 
-    有结构化字段时走 _signal_body（第一人称 + 钩子 + 开放循环）;
-    没有(旧事件)则退回原来的「标题行 + 原文案」。
-    """
+
+def compose_signal(ev):
+    """把 demon-track 的信号事件转成广场帖(带 cashtag + 走势图)。"""
     kind = ev.get('kind', '其他')
     sym = ev.get('symbol', '')
     futs = ev.get('futures', sym + 'USDT')
-    tag = safe_cashtag(sym, ev.get('address'))   # 事件里的地址在 ev 上, 这里没有 m
+    tag = safe_cashtag(sym, ev.get('address'), futures_sym=futs)
+    if not tag.startswith('$'):
+        return None, []
 
     body = _signal_body(ev, tag)
     if body is None:
         title = SIGNAL_TITLE.get(kind, '📊 雷达信号')
         raw = str(ev.get('text', ''))
-        # 去掉内部标题行(第一行), 保留说明部分
         old = raw.split('\n', 1)[1].strip() if '\n' in raw else raw
         body = f'{title} · {tag}\n{old}'
 
-    lines = [body, '', '点击上方币种可查看实时行情。数据筛选, 不构成投资建议。']
-    text = '\n\n'.join(x for x in lines if x)
+    lines = [
+        body,
+        '',
+        '点上方 $ 看实时盘口与费率，\n点关注接收盘中异动与每日观察池。\n数据筛选，不构成投资建议。',
+    ]
+    text = _inline_square_topic('\n\n'.join(x for x in lines if x), '#BinanceAlpha')
     chart = None
     try:
         import sys
         sys.path.insert(0, '/opt/alpha-radar')
         import x_chart
-        chart = x_chart.chart_signal(sym, futs)
+        tsuf, foot = SIGNAL_CHART_META.get(kind, ('雷达信号', '数据筛选，不构成投资建议'))
+        chart = x_chart.chart_signal(
+            sym, futs,
+            watermark=x_chart.SQUARE_WATERMARK,
+            footer=foot,
+            title_suffix=tsuf,
+        )
     except Exception:
         chart = None
     imgs = [str(chart)] if chart and Path(chart).exists() else []
     return text, imgs
 
 
-def post_signals(max_posts=3):
-    """消费信号队列, 每次最多发 max_posts 条。"""
+def post_signals(max_posts=3, dry_run=False):
+    """消费信号队列, 每次最多发 max_posts 条（受日配额与冷却硬约束）。"""
     if not SIGNAL_QUEUE.exists():
         print('无信号队列')
         return
@@ -572,24 +692,62 @@ def post_signals(max_posts=3):
     if not events:
         print('无新信号')
         return
-    # 只发最近的(避免积压刷屏)
-    events = events[-max_posts:]
+    sc = _sc_mod()
+    _SIGNAL_PRIORITY = {
+        '抢筹共振': 3, '逼空点火': 3, '放量突破': 3, '链上净买': 3,
+        '启动': 2, '止盈1': 2, '止盈2': 2, '持仓': 2,
+        '回撤': 1,
+    }
+    events.sort(
+        key=lambda item: (
+            -_SIGNAL_PRIORITY.get(str(item[1].get('kind', '')), 1),
+            -float(item[1].get('oi') or 0.0),
+            -float(item[1].get('ts') or 0.0),
+        )
+    )
+    events = events[:max_posts]
     sent = 0
     for key, ev in events:
+        kind = str(ev.get('kind', ''))
+        sym = str(ev.get('symbol', ''))
+        if sc.is_strict():
+            q_ok, q_reason = sc.check_quota(kind='signal', symbol=sym, signal_kind=kind)
+            if not q_ok:
+                print(f'[COMPLIANCE SKIP · signal] {kind} {sym}: {q_reason}')
+                if not dry_run:
+                    sc.log_skipped('signal', [q_reason], ev.get('text', ''))
+                    posted.add(key)
+                continue
         text, imgs = compose_signal(ev)
+        if not text:
+            print(f'[COMPLIANCE SKIP · signal] {kind} {sym}: 无法生成有效挖矿$cashtag')
+            if not dry_run:
+                sc.log_skipped('signal', ['无法生成有效挖矿$cashtag'], ev.get('text', ''))
+                posted.add(key)
+            continue
+        if dry_run:
+            ok, reasons = sc.validate_post(text, images=imgs, kind='signal')
+            print(f'[DRY-RUN] signal {kind} {sym}: validate={"PASS" if ok else "BLOCK"} reasons={reasons} imgs={imgs}')
+            print(text)
+            continue
         if imgs:
-            code, out = post_image(text, imgs)
+            code, out = post_image(text, imgs, kind='signal', symbol=sym, signal_kind=kind)
         else:
-            code, out = post_text(text)
-        if 'Success' in out:
+            code, out = post_text(text, kind='signal', symbol=sym, signal_kind=kind)
+        if 'Success' in (out or ''):
             posted.add(key)
             sent += 1
-            print(f"[OK] {ev.get('kind')} {ev.get('symbol')}")
+            _log_ledger('signal', out, f'{kind} {sym}')
+            print(f"[OK] {kind} {sym}")
+        elif str(out or '').startswith('SKIPPED:'):
+            posted.add(key)
+            print(f"[SKIP] {kind} {sym}: {out}")
         else:
-            print(f"[FAIL] {ev.get('kind')} {ev.get('symbol')}: {out.strip()[:150]}")
-            break  # 失败就停, 下轮重试
-    SIGNAL_STATE.write_text(json.dumps(sorted(posted), ensure_ascii=False))
-    print(f'本轮发送 {sent} 条信号帖')
+            print(f"[FAIL] {kind} {sym}: {(out or '').strip()[:150]}")
+            break
+    if not dry_run:
+        SIGNAL_STATE.write_text(json.dumps(sorted(posted), ensure_ascii=False))
+        print(f'本轮发送 {sent} 条信号帖')
 
 
 STOCK_TAG = 'Tokenized Stocks Launch Platform'
@@ -829,26 +987,46 @@ def compose_smart_money():
     return ps.compose(head, items, tail, limit=2000), []
 
 
+def _dry_run_report(kind, text, imgs):
+    sc = _sc_mod()
+    ok, reasons = sc.validate_post(text or '', images=imgs, kind=kind)
+    tags = sc.extract_cashtags(text or '')
+    print(f'[DRY-RUN] kind={kind} validate={"PASS" if ok else "BLOCK"} cashtags={tags} imgs={imgs}')
+    if reasons:
+        print(f'[DRY-RUN] reasons={reasons}')
+    print(text or '')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--scan', action='store_true')
     ap.add_argument('--review', action='store_true')
-    ap.add_argument('--test', action='store_true')
+    ap.add_argument('--test', action='store_true', help='仅本地合规自检干跑，不发真帖')
+    ap.add_argument('--dry-run', action='store_true', help='仅生成与合规审计，不调用广场OpenAPI发帖')
     ap.add_argument('--signal', action='store_true', help='消费信号队列发广场')
     ap.add_argument('--smart-money', action='store_true', help='发聪明钱买入榜')
     ap.add_argument('--smart-live', action='store_true', help='发聪明钱最新买入(链上追踪)')
     ap.add_argument('--text', type=str)
     args = ap.parse_args()
 
-    if not api_key():
+    if args.test:
+        sample = '币安Alpha雷达 · 连接测试 ✅\n后续将日更妖币观察池与复盘。数据筛选, 不构成投资建议。'
+        _dry_run_report('test', sample, [])
+        return
+
+    if not args.dry_run and not api_key():
         print('缺少 BINANCE_SQUARE_OPENAPI_KEY(env 或 /etc/square-post.env)')
         return
 
     if getattr(args, 'smart_live', False):
         text, imgs = compose_smart_live()
         if not text:
-            print('无聪明钱买入记录'); return
-        code, out = post_text(text)
+            print('无聪明钱买入记录')
+            return
+        if args.dry_run:
+            _dry_run_report('smart_live', text, imgs)
+            return
+        code, out = post_text(text, kind='smart_live')
         print('Success' if 'Success' in out else out.strip()[:200])
         return
 
@@ -857,40 +1035,50 @@ def main():
         if not text:
             print('无聪明钱数据')
             return
-        code, out = post_text(text)
+        if args.dry_run:
+            _dry_run_report('smart_money', text, imgs)
+            return
+        code, out = post_text(text, kind='smart_money')
         print(out)
         return
+
     if args.signal:
-        post_signals()
+        post_signals(dry_run=args.dry_run)
         return
-    if args.test:
-        code, out = post_text('币安Alpha雷达 · 连接测试 ✅\n后续将日更妖币观察池与复盘。数据筛选, 不构成投资建议。')
-        print(out)
-        return
+
     if args.text:
-        code, out = post_text(args.text)
+        if args.dry_run:
+            _dry_run_report('text', args.text, [])
+            return
+        code, out = post_text(args.text, kind='text')
         print(out)
         return
 
     text = imgs = None
+    _kind = 'scan' if args.scan else 'review'
     if args.scan:
         text, imgs = compose_scan()
     elif args.review:
         text, imgs = compose_review()
     if not text:
-        print('无可发内容(数据不足或候选为空)')
+        print('无可发内容(无有效挖矿cashtag或无异动，跳过)')
+        return
+
+    if args.dry_run:
+        _dry_run_report(_kind, text, imgs)
         return
 
     if imgs:
-        code, out = post_image(text, imgs)
+        code, out = post_image(text, imgs, kind=_kind)
     else:
-        code, out = post_text(text)
+        code, out = post_text(text, kind=_kind)
     print(out)
+    if str(out or '').startswith('SKIPPED:'):
+        return
     # 别让 systemd 报 success —— 发失败就是失败
     if 'Success' not in (out or ''):
         sys.exit(1)
     # 发成功才登记台账（总指挥 2026-10-25 裁定）
-    _kind = 'scan' if args.scan else 'review'
     _label = '妖币观察池图帖' if args.scan else '每日复盘图帖'
     _log_ledger(_kind, out, _label)
 

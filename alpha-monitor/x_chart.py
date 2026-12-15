@@ -51,12 +51,16 @@ def _style(ax):
 DEFAULT_WATERMARK = '@bidafa1801919'
 # 只留首字符 —— 保留「这是个账号」的观感，但尾巴数字不漏（留 a1919 等于没打码）。
 MASKED_WATERMARK = '@b***'
+# 币安广场合规水印：严禁带外部社媒 @handle（防 OCR 判推广第三方渠道）。
+SQUARE_WATERMARK = 'Binance Alpha Radar'
 
 
 def _save(fig, name, watermark=None):
     CHARTS.mkdir(parents=True, exist_ok=True)
-    fig.text(0.995, 0.005, watermark or DEFAULT_WATERMARK, ha='right', va='bottom',
-             color=MUTED, fontsize=9, alpha=0.85)
+    wm = DEFAULT_WATERMARK if watermark is None else watermark
+    if wm:
+        fig.text(0.995, 0.005, wm, ha='right', va='bottom',
+                 color=MUTED, fontsize=9, alpha=0.85)
     path = CHARTS / name
     fig.savefig(path, dpi=150, facecolor=BG, bbox_inches='tight')
     plt.close(fig)
@@ -317,11 +321,12 @@ def chart_review(name='review.png', watermark=None):
     return _save(fig, name, watermark)
 
 
-def chart_signal(symbol, futures_sym):
+def chart_signal(symbol, futures_sym, watermark=None, footer=None, title_suffix='启动信号触发'):
     """信号图: 近7日小时线收盘价。"""
     try:
-        import urllib.request
-        url = (f'https://fapi.binance.com/fapi/v1/klines?symbol={futures_sym}'
+        import urllib.parse, urllib.request
+        sym_q = urllib.parse.quote(str(futures_sym or ''), safe='')
+        url = (f'https://fapi.binance.com/fapi/v1/klines?symbol={sym_q}'
                f'&interval=1h&limit=168')
         req = urllib.request.Request(url, headers={'User-Agent': 'x-publisher/1'})
         raw = json.loads(urllib.request.urlopen(req, timeout=15).read())
@@ -333,12 +338,13 @@ def chart_signal(symbol, futures_sym):
     fig, ax = plt.subplots(figsize=(9, 4.2), facecolor=BG)
     ax.plot(closes, color=GOLD, linewidth=1.8)
     ax.fill_between(range(len(closes)), closes, min(closes), color=GOLD, alpha=0.12)
-    ax.set_title(f'{symbol} 近7日价格 (1h) · 启动信号触发', color=FG, fontsize=14)
+    ax.set_title(f'{symbol} 近7日价格 (1h) · {title_suffix}', color=FG, fontsize=14)
     _style(ax)
     ax.grid(axis='y', color=GRID, linewidth=0.6)
-    fig.text(0.01, 0.01, '启动 ≠ 上涨，只说明资金费率转负',
-             color=MUTED, fontsize=9.5)
-    return _save(fig, f'signal_{symbol}.png')
+    ft = '启动 ≠ 上涨，只说明资金费率转负' if footer is None else footer
+    if ft:
+        fig.text(0.01, 0.01, ft, color=MUTED, fontsize=9.5)
+    return _save(fig, f'signal_{symbol}.png', watermark)
 
 
 if __name__ == '__main__':
