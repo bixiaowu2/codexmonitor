@@ -12,7 +12,7 @@
   2) 2026-11-09T13:43Z 之前开的 91 笔改为 mark=ab_h2_v0_stale，不计入 150 判据（入场价是陈价）。
 """
 from __future__ import annotations
-import json, sqlite3, time
+import json, os, sqlite3, time
 from pathlib import Path
 OUTLIER_GUARD = os.environ.get('PAPER_AB_OUTLIER_GUARD', '1') != '0'
 
